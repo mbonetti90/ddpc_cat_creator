@@ -1,0 +1,17 @@
+fake_IO/
+__pycache__
+user*py
+tmp/
+tmp_notebooks/
+
+.vscode/
+.ipynb_checkpoints/
+__pycache__/
+*.pyc
+*.pyo
+*.pyd
+*.so
+*.egg
+*.egg-info
+
+pipeline.py

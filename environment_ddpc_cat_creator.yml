@@ -1,0 +1,9 @@
+name: env_ddpc_cat_creator
+channels:
+  - conda-forge
+  - defaults
+dependencies:
+  - python=3.11
+  - pip
+  - pip:
+      - -r requirements_ddpc_cat_creator.txt

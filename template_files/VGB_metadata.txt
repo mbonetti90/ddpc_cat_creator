@@ -1,0 +1,19 @@
+Version: 0.0
+Owners: Thomas Kupfer, Valeriya Korol
+Contributors: Stas Babak, Antoine Petiteau
+Emails: thomas.kupfer@uni-hamburg.de, korol@mpa-garching.mpg.de
+References: https://doi.org/10.48550/arXiv.2302.12719, https://doi.org/10.1093/mnras/sty1545, https://doi.org/10.1007/s41114-022-00041-y
+Website: https://gitlab.in2p3.fr/LISA/lisa-verification-binaries
+Description: "
+LISA Verification Binaries
+
+Candidate verification binaries are a class of binary stars with ultrashort orbital periods, consisting of a white dwarf or neutron star primary and a compact Helium-star/white dwarf/neutron star secondary that have been already discovered through electromagnetic radiation. This page collects an up-to-date sample of verification binaries based on recent re-analysis of [Kupfer et al. (2024)](https://arxiv.org/abs/2302.12719).
+The sample includes 5 types of binaries:
+* **Detached double white dwarfs (DWDs)** is a non-interacting binary composed of two white dwarf stars.
+* **AM Canum Venaticorum (AM CVn) star** is an interacting binary in which both donor and accretor are white dwarf stars named after the first discovered AM Canum Venaticorum star.
+* **Ultra-compact X-ray binary (UCXB)** is a type of X-ray binary with an accreting neutron star (or black hole; however no systems containing black holes have been unambiguously confirmed yet). Based on the orbit compactness argument, the donor star is either a white dwarf, a semi-degenerate dwarf or a helium star.
+* **Hot subdwarfs (sdB)** is a compact Helium-star stripped of its Hydrogen outer layer with a white dwarf companion (neutron star or black hole companions are allowed theoretically, however non have been discovered yet).
+* **Cataclismic variable (CV)**  is a type of binary star system that consists of a white dwarf and a non-degenerate secondary star,often a red dwarf. These systems are characterized by irregular and often dramatic changes in their brightness. The variability in their brightness is primarily due to the transfer of mass from the secondary star to the white dwarf through an accretion disk or direct impact, leading to occasional outbursts or more sustained periods of increased brightness.
+"
+Waveform: XXX
+SkyCoordinateSystem: Equatorial

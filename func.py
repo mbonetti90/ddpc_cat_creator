@@ -37,8 +37,12 @@ import define as d
 VERBOSE = False
 # Function to set VERBOSE to True
 def set_verbose_true() -> None:
+    set_verbose(True)
+
+def set_verbose(flag: bool) -> None:
+    """Set the verbosity of the module (process_catalog calls it with its `verbose` argument)."""
     global VERBOSE
-    VERBOSE = True
+    VERBOSE = bool(flag)
 
 # Global constants flag
 USE_ASTROPY_CONSTANTS = False
@@ -124,100 +128,56 @@ def standardize_data(
     # check if column headers exist and are valid
     headers_expected_keys = list(P1.keys()) + list(P2.keys())
 
-    get_header_from_file = False
-    add_unit_to_existing_header = False
+    default_header = len(data.colnames) > 0 and all(re.fullmatch(r"col\d+", c) for c in data.colnames)  # no header line in the file
 
-    default_header = all("col" in c for c in data.colnames)  # assuming default col1, col2,... names if no headers
-    
-    # --- Case 1: headers already present and are complying with expected format ---
-    if data.colnames and not default_header:  # an existing header is present
-
-        header = {col: col for col in data.colnames}
-        
-        # Validate each header against expected keys
-        rename_map = {}
-        for col in header.values():
-            # Expecting format "Key[unit]"
+    # --- Case 1: no header file, column names already "CanonicalName[unit]" ---
+    if not file_header:
+        problems = []
+        for col in data.colnames:
             match = re.match(r"^(\w+)\[(.*)\]$", col)
             if not match:
-                #raise ValueError(f"Column '{col}' does not follow expected format 'Key[unit]'")
-                warnings.warn(f"Column '{col}' does not follow expected format 'Key[unit]'. Looking for a header file...")
-                get_header_from_file = True
-                add_unit_to_existing_header = True
-                break
-            key, unit = match.groups()
-            if key not in headers_expected_keys:
-                warnings.warn(f"Unrecognized key '{key}' in data file for {source_type}. Looking for a header file...")
-                get_header_from_file = True
-                break
-        
-    # --- Case 2: no headers in data or, if present, it needs to be relabelled with keys retrieved from header file ---
-    if default_header or get_header_from_file:
-        
-        warnings.warn("Column headers are missing in the input data file or they do not match the expected format. Looking for a header file...")
-        
-        if not file_header or not os.path.isfile(file_header):
-            raise ValueError("Header file is required when data file lacks headers or do not match expected format. Please provide a valid header file.")
-        
-        # get the header info from the header file
-        header = parse_header_file(file_header, source_type)
+                problems.append(f"'{col}' does not follow the format 'Key[unit]'")
+            elif match.group(1) not in headers_expected_keys:
+                problems.append(f"'{match.group(1)}' is not a {source_type} column in define.py")
+        if default_header or problems:
+            raise ValueError(
+                "Column names in the input data are not 'CanonicalName[unit]' "
+                + ("(the file has no header line)" if default_header else "; ".join(problems))
+                + ". Please provide a header file mapping canonical names to input columns, e.g. "
+                "'PrimaryMassSourceFrame: m1[Msun]'."
+            )
 
-        # Validate keys
-        for key in header.keys():
-            if key not in headers_expected_keys:
-                raise ValueError(f"Unrecognized key '{key}' in header file for {source_type}")
+    # --- Case 2/3: header file maps canonical names to input columns (with units) ---
+    else:
+        if not os.path.isfile(file_header):
+            raise ValueError(f"Header file {file_header} not found.")
+        header = parse_header_file(file_header, source_type)  # validates the canonical keys
 
-        if default_header: # no headers in data, default are col1, col2,...
-            # Build column rename mapping: use col1, col2,... -> key[unit]
-            rename_map = {}
-            for key, val in header.items():
-                match = re.match(r"^(\w+)\[(.*)\]$", val)
-                if not match:
-                    raise ValueError(f"Column '{val}' does not follow expected format 'Key[unit]'")
-                key2, unit = match.groups()
-                unit = f"[{unit}]"
-                if not unit.startswith("[") or not unit.endswith("]"):
-                    raise ValueError(f"Unit for key '{key}' must be in '[unit]' format, got {unit}")
-                rename_map[key2] = f"{key}{unit}"
-
-        else:  # headers present in data
-            # Build column rename mapping: use existing col name -> key[unit]
-            rename_map = {}
-            columns_to_remove = set(data.colnames)
-            for key, val in header.items():
-                if VERBOSE:
-                    print(f"Processing header mapping: '{key}' -> '{val}'")
-                match = re.match(r"^(\w+)\[(.*)\]$", val)
-                if not match:
-                    raise ValueError(f"Column '{val}' does not follow expected format 'Key[unit]'")
-                key2, unit = match.groups()
-                unit = f"[{unit}]"
-
-                columns_to_remove.discard(key2)
-
-                if add_unit_to_existing_header:
-                    data.rename_column(key2, f"{key2}{unit}")
-
-                if not unit.startswith("[") or not unit.endswith("]"):
-                    raise ValueError(f"Unit for key '{key2}' must be in '[unit]' format, got {unit}")
-                rename_map[val] = f"{key}{unit}"
-       
-
-        # Remove any columns not in the header mapping
-        for col in columns_to_remove:
+        mapped = QTable()
+        used = set()
+        for key, val in header.items():
+            match = re.match(r"^(.+?)\s*\[(.*)\]$", val)
+            if not match:
+                raise ValueError(f"Header file entry '{key}: {val}' does not follow the format 'column[unit]'")
+            src, unit = match.group(1).strip(), match.group(2)
+            # the input column can be named 'src' or already 'src[unit]'
+            for candidate in (val, f"{src}[{unit}]", src):
+                if candidate in data.colnames:
+                    break
+            else:
+                raise ValueError(
+                    f"Header file maps '{key}' to column '{src}', which is not in the input data. "
+                    f"Available columns: {data.colnames}"
+                )
             if VERBOSE:
-                print(f"Removing unrecognized column '{col}'")  
-            del data[col]
+                print(f"Header mapping: '{candidate}' -> '{key}[{unit}]'")
+            mapped[f"{key}[{unit}]"] = data[candidate].copy()
+            used.add(candidate)
 
-        if VERBOSE:
-            print("Column rename mapping:", rename_map)
-            print("Data columns before renaming:", data.colnames)
-
-        # Rename columns in data
-        for col in data.colnames:
-            if VERBOSE:
-                print(f"Renaming column '{col}' to '{rename_map[col]}'")
-            data.rename_column(col, rename_map[col])
+        unused = [c for c in data.colnames if c not in used]
+        if unused:
+            warnings.warn(f"Columns of the input data not in the header file are ignored: {unused}")
+        data = mapped
 
     ################################################################
     # Extract units from column headers, expected format "Key[unit]"
@@ -297,15 +257,19 @@ def _eccentricity_is_zero_or_absent(data):
 def validate_and_complete_data(
     data: QTable, 
     user_metadata: dict, 
-    source_type: str
-) -> QTable:
+    source_type: str,
+    rng: np.random.RandomState | None = None,
+) -> tuple[QTable, dict]:
     """
     Completes missing optional astrophysical quantities in the QTable data
     for a given source type by inferring or generating them.
 
     Args:
         data (QTable): Input QTable with existing data
+        user_metadata (dict): metadata of the catalogue
         source_type (str): The type of source to guide optional column completion
+        rng (np.random.RandomState, optional): random generator used to sample missing optional
+            columns. If None, the global numpy random state is used.
 
     Returns:
         QTable: The completed data table
@@ -325,15 +289,22 @@ def validate_and_complete_data(
     if 'CommonDatasetName' not in user_metadata:
         raise ValueError(f"Entry 'CommonDatasetName' is required in metadata (e.g., 'mojito-light', 'mojito-heavy').")
 
-    d.COMMON_DATASET_NAME = user_metadata['CommonDatasetName']
 
     ##########################################################################################
     # check for metadata entries
 
-    if 'NumberBinaries' not in user_metadata:
-        user_metadata['NumberBinaries'] = len(data)
-    if 'SourceType' not in user_metadata:
-        user_metadata['SourceType'] = source_type
+    if 'NumberBinaries' in user_metadata and str(user_metadata['NumberBinaries']) != str(len(data)):
+        warnings.warn(f"NumberBinaries={user_metadata['NumberBinaries']} in metadata, but the data has {len(data)} rows: using {len(data)}.")
+    user_metadata['NumberBinaries'] = len(data)
+    if 'SourceType' in user_metadata and user_metadata['SourceType'] != source_type:
+        raise ValueError(f"SourceType '{user_metadata['SourceType']}' in metadata differs from the selected source type '{source_type}'.")
+    user_metadata['SourceType'] = source_type
+
+    sky = str(user_metadata.get('SkyCoordinateSystem', '')).strip()
+    allowed_sky = {'equatorial': 'Equatorial', 'ecliptic': 'Ecliptic'}
+    if sky.lower() not in allowed_sky:
+        raise ValueError(f"SkyCoordinateSystem must be one of {list(allowed_sky.values())} in metadata, got '{sky}'.")
+    user_metadata['SkyCoordinateSystem'] = allowed_sky[sky.lower()]
     if 'LISA_EPOCH_TCB' not in user_metadata:
         user_metadata['LISA_EPOCH_TCB'] = LISA_EPOCH_TCB  # Add epoch info
     if 'DateCreation' not in user_metadata:
@@ -434,14 +405,13 @@ def validate_and_complete_data(
     ##################################################################################################################
     ##################################################################################################################
 
-    # Add Redshift if missing and LuminosityDistance is available
+    # Add Redshift if missing: zero for (galactic) WD-WD, otherwise from LuminosityDistance
+    if "Redshift" not in data.colnames and source_type == "StellarBinaryWDWD":
+        data["Redshift"] = np.zeros(len(data)) * u.dimensionless_unscaled
     if ("Redshift" not in data.colnames 
         and "LuminosityDistance" in data.colnames
     ):
-        if source_type == "StellarBinaryWDWD":
-            data["Redshift"] = np.zeros(len(data))
-        else:
-            data["Redshift"] = dL_to_z_interp(data["LuminosityDistance"])
+        data["Redshift"] = dL_to_z_interp(data["LuminosityDistance"].to_value(u.Mpc)) * u.dimensionless_unscaled
 
     # Add LuminosityDistance if missing and Redshift is available
     if ("LuminosityDistance" not in data.colnames 
@@ -562,7 +532,7 @@ def validate_and_complete_data(
         if ("RightAscension" not in data.colnames or "Declination" not in data.colnames) and ("EclipticLongitude" in data.colnames and "EclipticLatitude" in data.colnames):
             print("Converting ecliptic to equatorial coordinates...")
 
-            ra, dec = EclipticSSB_to_EquatorialSSB(data["EclipticLongitude"], data["EclipticLatitude"], data["LuminosityDistance"].to("Mpc"))
+            ra, dec = EclipticSSB_to_EquatorialSSB(data["EclipticLongitude"], data["EclipticLatitude"], _distance_or_none(data))
             data["RightAscension"] = ra
             data["Declination"] = dec
 
@@ -584,7 +554,7 @@ def validate_and_complete_data(
         if ("EclipticLongitude" not in data.colnames or "EclipticLatitude" not in data.colnames) and ("RightAscension" in data.colnames and "Declination" in data.colnames):
             print("Converting equatorial to ecliptic coordinates...")
 
-            lam, beta = EquatorialSSB_to_EclipticSSB(data["RightAscension"], data["Declination"], data["LuminosityDistance"])
+            lam, beta = EquatorialSSB_to_EclipticSSB(data["RightAscension"], data["Declination"], _distance_or_none(data))
             data["EclipticLongitude"] = lam
             data["EclipticLatitude"] = beta
 
@@ -614,12 +584,14 @@ def validate_and_complete_data(
                 continue
 
             col_range = P2[column]["range"]
-            samples = np.random.uniform(col_range[0], col_range[1], size=len(data))
+            samples = (rng if rng is not None else np.random).uniform(col_range[0], col_range[1], size=len(data))
 
             if P2[column]["sampling"] == "uniform":
                 values = samples
-            elif P2[column]["sampling"] == "cos_uniform":  # e.g., cosine sampling
+            elif P2[column]["sampling"] == "cos_uniform":  # polar angles in [0, pi]
                 values = np.arccos(samples)
+            elif P2[column]["sampling"] == "sin_uniform":  # latitudes in [-pi/2, pi/2]
+                values = np.arcsin(samples)
             else:
                 raise ValueError(f"Provide correct sampling option for {column}!")
 
@@ -676,10 +648,15 @@ def validate_and_complete_data(
     ##################################################################################################################
     # Add coalescence time estimate if missing (Peters approximation)
     if "TimeCoalescencePetersSourceFrame" not in data.colnames:
-        if VERBOSE:
-            print("Computing coalescence time using Peters approximation...")
-
-        data["TimeCoalescencePetersSourceFrame"] = merger_time(data)
+        if "TimeCoalescencePetersSSBFrame" in data.colnames:
+            # given in the SSB frame: keep it and convert
+            data["TimeCoalescencePetersSourceFrame"] = data["TimeCoalescencePetersSSBFrame"]/(1+data["Redshift"])
+        else:
+            if VERBOSE:
+                print("Computing coalescence time using Peters approximation...")
+            data["TimeCoalescencePetersSourceFrame"] = merger_time(data)
+            data["TimeCoalescencePetersSSBFrame"] = data["TimeCoalescencePetersSourceFrame"]*(1+data["Redshift"])
+    elif "TimeCoalescencePetersSSBFrame" not in data.colnames:
         data["TimeCoalescencePetersSSBFrame"] = data["TimeCoalescencePetersSourceFrame"]*(1+data["Redshift"])
 
     if "TimeCoalescenceSourceFrame" not in data.colnames and "TimeCoalescenceSSBFrame" in data.colnames:
@@ -691,29 +668,27 @@ def validate_and_complete_data(
     if "TimeReferenceSSBFrame" not in data.colnames:
         data["TimeReferenceSSBFrame"] = np.zeros(len(data)) * u.Unit("s")
 
-    # check if primary mass is larger than secondary mass
-    if ("PrimaryMassSourceFrame" in data.colnames 
-    and "SecondaryMassSourceFrame" in data.colnames
-    and "PrimaryMassSSBFrame" in data.colnames
-    and "SecondaryMassSSBFrame" in data.colnames
-    ):
-        swapped_indices = data["PrimaryMassSourceFrame"] < data["SecondaryMassSourceFrame"]
+    # check if primary mass is larger than secondary mass; if not, swap ALL primary/secondary quantities
+    # (masses, spins, spin angles and components) so that each spin stays with its body
+    if "PrimaryMassSourceFrame" in data.colnames and "SecondaryMassSourceFrame" in data.colnames:
+        swapped_indices = np.asarray(data["PrimaryMassSourceFrame"] < data["SecondaryMassSourceFrame"])
         if np.any(swapped_indices):
-            warnings.warn("Some entries have PrimaryMassSourceFrame < SecondaryMassSourceFrame. Swapping the masses to ensure PrimaryMassSourceFrame >= SecondaryMassSourceFrame.")
-            temp = data["PrimaryMassSourceFrame"][swapped_indices].copy()
-            data["PrimaryMassSourceFrame"][swapped_indices] = data["SecondaryMassSourceFrame"][swapped_indices]
-            data["SecondaryMassSourceFrame"][swapped_indices] = temp
-
-            temp = data["PrimaryMassSSBFrame"][swapped_indices].copy()
-            data["PrimaryMassSSBFrame"][swapped_indices] = data["SecondaryMassSSBFrame"][swapped_indices]
-            data["SecondaryMassSSBFrame"][swapped_indices] = temp
+            pairs = [(c, "Secondary" + c[len("Primary"):]) for c in data.colnames
+                     if c.startswith("Primary") and "Secondary" + c[len("Primary"):] in data.colnames]
+            warnings.warn(f"{swapped_indices.sum()} entries have PrimaryMassSourceFrame < SecondaryMassSourceFrame. "
+                          f"Swapping primary and secondary quantities: {[p for p, _ in pairs]}.")
+            for prim, sec in pairs:
+                temp = data[prim][swapped_indices].copy()
+                data[prim][swapped_indices] = data[sec][swapped_indices]
+                data[sec][swapped_indices] = temp
 
     # Add chirp mass SSB frame, total mass SSB frame and mass-ratio
-    if "ChirpMassSSBFrame" not in data.colnames:
+    has_masses = "PrimaryMassSourceFrame" in data.colnames and "SecondaryMassSourceFrame" in data.colnames
+    if "ChirpMassSSBFrame" not in data.colnames and has_masses:
         data["ChirpMassSSBFrame"] = ((data["PrimaryMassSourceFrame"]*data["SecondaryMassSourceFrame"])**(3/5)/(data["PrimaryMassSourceFrame"]+data["SecondaryMassSourceFrame"])**(1/5))*(1+data["Redshift"])
-    if "TotalMassSSBFrame" not in data.colnames:
+    if "TotalMassSSBFrame" not in data.colnames and has_masses:
         data["TotalMassSSBFrame"] = (data["PrimaryMassSourceFrame"]+data["SecondaryMassSourceFrame"])*(1+data["Redshift"])
-    if "MassRatio" not in data.colnames:
+    if "MassRatio" not in data.colnames and has_masses:
         data["MassRatio"] = data["SecondaryMassSourceFrame"]/data["PrimaryMassSourceFrame"]
     if "MassRatio" in data.colnames and "MassRatioBig" not in data.colnames:
         larger_than_one_indices = data["MassRatio"] > 1
@@ -729,7 +704,36 @@ def validate_and_complete_data(
     if "MassRatioBig" not in data.colnames and "MassRatio" in data.colnames:
         data["MassRatioBig"] = 1/data["MassRatio"]
 
+    # Final pass: express every column in the unit prescribed by define.py
+    data = _enforce_schema_units(data, source_type)
+
     return data, user_metadata
+
+
+def _distance_or_none(data: QTable):
+    """LuminosityDistance in Mpc if available (sky conversions only need the direction)."""
+    return data["LuminosityDistance"].to(u.Mpc) if "LuminosityDistance" in data.colnames else None
+
+
+def _enforce_schema_units(data: QTable, source_type: str) -> QTable:
+    """Convert every column to its define.py unit; warn about columns that are not in define.py."""
+    spec = {**d.COLUMNS[source_type]["REQUIRED_COLUMNS"], **d.COLUMNS[source_type]["OPTIONAL_COLUMNS"]}
+    for col in data.colnames:
+        if col not in spec:
+            warnings.warn(f"Column '{col}' is not defined for {source_type} in define.py.")
+            continue
+        values = data[col]
+        if getattr(values, "dtype", None) is not None and values.dtype.kind in ("U", "S", "O"):
+            continue
+        expected = u.Unit(spec[col]["unit"])
+        if not isinstance(values, u.Quantity):
+            if getattr(values, "unit", None) is None and expected == u.dimensionless_unscaled:
+                data[col] = u.Quantity(np.asarray(values), u.dimensionless_unscaled, dtype=np.asarray(values).dtype)
+                continue
+            raise ValueError(f"Column '{col}' has no unit, expected '{expected}'.")
+        if str(values.unit) != str(expected):
+            data[col] = values.to(expected)
+    return data
 
 ########################################################################################################
 def merger_time(
@@ -802,8 +806,8 @@ def merger_time(
         sma = (G*(m1+m2)/(2*np.pi*data["GW22FrequencySourceFrame"].value/2)**2)**(1/3)
         ecc = np.zeros(len(m1))
     else:
-        warnings.warn("Cannot compute coalescence time. Set it to zero.")
-        return np.zeros(len(data))*u.Unit("s")
+        warnings.warn("Cannot compute coalescence time (masses or orbital frequency missing). Set it to NaN.")
+        return np.full(len(data), np.nan)*u.Unit("s")
 
     Tmerger = np.zeros(len(m1))
     for i,(m1_in,m2_in,a_in,e_in) in enumerate(zip(m1,m2,sma,ecc)):
@@ -950,15 +954,28 @@ def _is_missing(x) -> bool:
     except Exception:
         return False
 
+def output_path(output_file: str, common_dataset_name: str) -> str:
+    """Path actually written by save_to_hdf5: '<output without .hdf5>_<CommonDatasetName>.hdf5'."""
+    suffix = f"_{common_dataset_name}.hdf5"
+    if output_file.endswith(suffix):
+        return output_file
+    if output_file.endswith(".hdf5"):
+        return output_file[: -len(".hdf5")] + suffix
+    return output_file + suffix
+
+
 def save_to_hdf5(
     data: QTable, 
     user_metadata: dict, 
     output_file: str, 
     source_type: str,
     astro_data: QTable | None = None,
-) -> None:
+) -> str:
     """
     Saves standardized QTable data to an HDF5 file.
+
+    The file is written to '<output_file without .hdf5>_<CommonDatasetName>.hdf5'
+    (unless output_file already ends with that suffix).
 
     Args:
         data (QTable): Standardized data to be saved
@@ -968,12 +985,12 @@ def save_to_hdf5(
         astro_data (QTable, optional): Additional astrophysical data to be saved in a
             separate "Astro" group. Must have the same number of rows as data. No
             unit or column validation is applied. Units are preserved if present.
+
+    Returns:
+        str: path of the written file.
     """
 
-    if not output_file.endswith(".hdf5"):
-        out_file = output_file + f"_{d.COMMON_DATASET_NAME}.hdf5"
-    else:
-        out_file = output_file.replace(".hdf5", f"_{d.COMMON_DATASET_NAME}.hdf5")
+    out_file = output_path(output_file, user_metadata["CommonDatasetName"])
 
     # Validate astro_data length before opening the file
     if astro_data is not None:
@@ -982,6 +999,9 @@ def save_to_hdf5(
                 f"Length mismatch: astro_data has {len(astro_data)} rows but "
                 f"Binaries data has {len(data)} rows. They must be equal."
             )
+
+    out_dir = os.path.dirname(os.path.abspath(out_file))
+    os.makedirs(out_dir, exist_ok=True)
 
     with h5py.File(out_file, 'w') as hdf:
 
@@ -997,51 +1017,81 @@ def save_to_hdf5(
         print("\nWriting Binaries...")
         binaries = hdf.create_group("Binaries")
         for column in data.colnames:
-            if data[column].dtype.kind == "U":
-                column_data = np.array([("" if _is_missing(x) else str(x)) for x in data[column]],dtype=object,)
-                if VERBOSE:
-                    print(f"writing binaries -> {column} = {column_data}")
-                dset = binaries.create_dataset(column, data=column_data, compression="gzip")
-            else:
-                column_data = data[column].value if hasattr(data[column], 'unit') else data[column]
-                if VERBOSE:
-                    print(f"writing binaries -> {column} = {column_data}")
-                dset = binaries.create_dataset(column, data=column_data, compression="gzip")
-
-                # Attach unit if available
-                if hasattr(data[column], 'unit'):
-                    dset.attrs.create("unit", str(data[column].unit))
+            if VERBOSE:
+                print(f"writing binaries -> {column} = {data[column]}")
+            _write_column(binaries, column, data[column])
 
         # Write astro data (no validation, no unit checks — raw pass-through)
-        print("\nWriting Astro data...")
         if astro_data is not None:
+            print("\nWriting Astro data...")
             astro_grp = hdf.create_group("Astro")
             for column in astro_data.colnames:
-                col = astro_data[column]
-                if hasattr(col, 'dtype') and col.dtype.kind == "U":
-                    col_data = np.array([("" if _is_missing(x) else str(x)) for x in col], dtype=object)
-                    if VERBOSE:
-                        print(f"writing astro -> {column} = {col_data}")
-                    astro_grp.create_dataset(column, data=col_data, compression="gzip")
-                else:
-                    col_data = col.value if hasattr(col, 'unit') else np.array(col)
-                    if VERBOSE:
-                        print(f"writing astro -> {column} = {col_data}")
-                    dset = astro_grp.create_dataset(column, data=col_data, compression="gzip")
-                    if hasattr(col, 'unit'):
-                        dset.attrs.create("unit", str(col.unit))
+                if VERBOSE:
+                    print(f"writing astro -> {column} = {astro_data[column]}")
+                _write_column(astro_grp, column, astro_data[column])
 
     print(f"HDF5 file saved to {out_file}.")
 
     # Generate README file
-    write_hdf5_readme(out_file, output_readme_path=out_file.replace(".hdf5","_readme.md"))
-    print(f"readme file saved to {out_file.replace('.hdf5','_readme.md')}.")
+    readme = write_hdf5_readme(out_file, output_readme_path=out_file.replace(".hdf5","_readme.md"))
+    print(f"readme file saved to {readme}.")
+    return out_file
 
 ########################################################################################################
 
+def _now_utc() -> str:
+    return datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S %Z")
+
+
+def _meta_as_list(v) -> list:
+    """Normalize a metadata value (str, list, numpy array, bytes, number) to a list of str for comparisons."""
+    if isinstance(v, np.ndarray):
+        v = v.tolist()
+    if not isinstance(v, (list, tuple)):
+        v = [v]
+    return [x.decode("utf-8") if isinstance(x, (bytes, np.bytes_)) else str(x) for x in v]
+
+
+def _read_group(group: h5py.Group) -> QTable:
+    """Read all datasets of a group into a QTable (units from the 'unit' attribute, strings decoded)."""
+    out = QTable()
+    for name, obj in group.items():
+        if not isinstance(obj, h5py.Dataset):
+            continue
+        if obj.dtype.kind in ("S", "O"):
+            out[name] = np.asarray(obj.asstr()[()], dtype=str)
+            continue
+        vals = obj[()]
+        unit_attr = obj.attrs.get("unit", None)
+        if isinstance(unit_attr, (bytes, bytearray, np.bytes_)):
+            unit_attr = unit_attr.decode("utf-8", errors="ignore")
+        if unit_attr is None or unit_attr == "None":
+            out[name] = vals
+            continue
+        try:
+            out[name] = u.Quantity(vals, u.Unit(str(unit_attr)), dtype=vals.dtype)
+        except Exception:
+            warnings.warn(f"Cannot parse unit '{unit_attr}' of dataset '{name}': stored without unit.")
+            out[name] = vals
+    return out
+
+
+def _write_column(group: h5py.Group, name: str, col) -> None:
+    """Write one QTable column to a group, with its unit as attribute ('' for dimensionless)."""
+    if getattr(col, "dtype", None) is not None and col.dtype.kind == "U":
+        data = np.array([("" if _is_missing(x) else str(x)) for x in col], dtype=object)
+        group.create_dataset(name, data=data, dtype=h5py.string_dtype(encoding="utf-8"), compression="gzip")
+        return
+    unit = getattr(col, "unit", None)
+    data = col.value if isinstance(col, u.Quantity) else np.asarray(col)
+    dset = group.create_dataset(name, data=data, compression="gzip")
+    if unit is not None:
+        dset.attrs.create("unit", str(unit))
+
+
 def read_or_update_hdf5(
     hdf5_file: str,
-    source_type: str,
+    source_type: str | None = None,
     new_columns: QTable | None = None,
     new_metadata: dict | None = None,
     overwrite: bool = False,
@@ -1050,275 +1100,168 @@ def read_or_update_hdf5(
     """
     Read and optionally update a standardized HDF5 catalog produced by save_to_hdf5.
 
-    This utility supports two operations:
-    - Read: If no updates are provided, returns (data_qtable, metadata_dict, astro_qtable_or_None).
-    - Update: Add new columns (and/or metadata attributes). Existing datasets/attributes
-      are protected unless overwrite=True.
+    - Read: if no updates are provided, returns (data_qtable, metadata_dict, astro_qtable_or_None).
+    - Update: add new columns to `Binaries` / `Astro` and new entries to `Metadata`.
+      Existing datasets/attributes with *different* content are replaced only if overwrite=True;
+      identical ones are skipped. Everything is checked before the file is modified, so a failed
+      update leaves the file untouched. `DateUpdate` is always set.
 
-    Limitations:
-    - Column updates: This function adds new per-row datasets under the `Binaries` group,
-      or overwrites existing ones if overwrite=True. It does not append rows. All
-      provided columns must match the existing catalog length.
-    - Metadata updates: Attributes are added/updated on the `Metadata` group. If a key
-      already exists and overwrite=False, a ValueError is raised.
-    - Astro updates: new_astro_columns are written to (or merged into) the `Astro` group
-      without any column-name or unit validation.
+    Limitations: rows cannot be appended; every new column must have NumberBinaries rows.
+    Derived quantities are NOT recomputed (e.g. adding Redshift does not update SSB-frame masses).
 
     Args:
-        hdf5_file: Path to HDF5 file. If it doesn't end with .hdf5, ".hdf5" is appended.
-        new_columns: Optional QTable containing new columns to add/overwrite in Binaries.
-                     Each column may be an astropy Quantity (preferred) or strings.
-        new_metadata: Optional dict of metadata entries to add/overwrite in Metadata attrs.
-        overwrite: If True, allow overwriting existing datasets/attributes.
-        new_astro_columns: Optional QTable with additional astrophysical data to add/overwrite
-                           in the Astro group. No column-name validation is applied. Must have
-                           the same number of rows as the existing Binaries data.
-
-    Returns:
-        (data_qtable, metadata_dict, astro_qtable_or_None): The in-file data and metadata
-        after any updates. The third element is a QTable with the Astro group contents, or
-        None if the Astro group does not exist.
+        hdf5_file: exact path of the HDF5 file.
+        source_type: expected SourceType; if None it is taken from the file metadata.
+        new_columns: QTable with new columns for Binaries (names must be in define.py).
+        new_metadata: dict of metadata entries to add/replace.
+        overwrite: allow replacing existing datasets/attributes with different content.
+        new_astro_columns: QTable with additional columns for the Astro group (no name/unit validation).
     """
-    # Validate source type
-    if source_type not in d.SOURCE_TYPE:
-        raise ValueError(f"Selected source type {source_type} is not supported. Choose among: {d.SOURCE_TYPE}")
-    
-    encoded_columns = list(d.COLUMNS[source_type]["REQUIRED_COLUMNS"].keys()) + list(d.COLUMNS[source_type]["OPTIONAL_COLUMNS"].keys())
-
-    # Normalize filename
-    if not hdf5_file.endswith(".hdf5"):
-        hdf5_path = hdf5_file + f"_{d.COMMON_DATASET_NAME}.hdf5"
-    else:
-        hdf5_path = hdf5_file.replace(".hdf5", f"_{d.COMMON_DATASET_NAME}.hdf5")
-
+    hdf5_path = hdf5_file
     if not os.path.exists(hdf5_path):
-        raise FileNotFoundError(f"HDF5 file not found: {hdf5_path}")
+        raise FileNotFoundError(
+            f"HDF5 file not found: {hdf5_path}. Give the exact path of the catalogue "
+            "(create mode writes '<output>_<CommonDatasetName>.hdf5')."
+        )
 
-    # Open in append mode (read/write)
-    with h5py.File(hdf5_path, "a") as hdf:
-        # Ensure groups exist
+    updating = new_columns is not None or new_metadata is not None or new_astro_columns is not None
+
+    with h5py.File(hdf5_path, "a" if updating else "r") as hdf:
         binaries = hdf.get("Binaries")
         if binaries is None:
-            #binaries = hdf.create_group("Binaries")
             raise ValueError(f"No Binaries group in hdf5 file {hdf5_path}. Check file.")
         metadata_grp = hdf.get("Metadata")
         if metadata_grp is None:
-            #metadata_grp = hdf.create_group("Metadata")
             raise ValueError(f"No Metadata group in hdf5 file {hdf5_path}. Check file.")
 
-        # Determine expected row count (N) from existing datasets, if any
+        # ---- source type
+        file_source_type = metadata_grp.attrs.get("SourceType", None)
+        if isinstance(file_source_type, bytes):
+            file_source_type = file_source_type.decode("utf-8")
+        if source_type is None:
+            source_type = file_source_type
+        if source_type not in d.SOURCE_TYPE:
+            raise ValueError(f"Selected source type {source_type} is not supported. Choose among: {d.SOURCE_TYPE}")
+        if file_source_type is not None and file_source_type != source_type:
+            raise ValueError(f"{hdf5_path} contains SourceType '{file_source_type}', not '{source_type}'.")
+        encoded_columns = set(d.COLUMNS[source_type]["REQUIRED_COLUMNS"]) | set(d.COLUMNS[source_type]["OPTIONAL_COLUMNS"])
+
+        # ---- number of rows
         N = None
-        for name, ds in binaries.items():
-            if isinstance(ds, h5py.Dataset):
-                if ds.shape and ds.shape[0] is not None:
-                    N = ds.shape[0]
-                    break
-        # If Binaries is empty, N remains None and will be inferred from new_columns
+        for ds in binaries.values():
+            if isinstance(ds, h5py.Dataset) and ds.shape:
+                N = ds.shape[0]
+                break
         if N != metadata_grp.attrs.get("NumberBinaries", None):
             raise ValueError(
-                f"Mismatch in NumberBinaries metadata: expected {N}, found {metadata_grp.attrs.get('NumberBinaries', None)}"
+                f"Mismatch in NumberBinaries metadata: datasets have {N} rows, "
+                f"metadata says {metadata_grp.attrs.get('NumberBinaries', None)}"
             )
 
-        # Handle column updates
-        if new_columns is not None:
-            if not isinstance(new_columns, QTable):
-                raise TypeError("new_columns must be an astropy.table.QTable when provided")
+        # ---- validate all updates before writing anything
+        def plan_columns(table, group, group_name, check_names):
+            """Return the columns of `table` that must be written to `group`."""
+            if table is None:
+                return []
+            if not isinstance(table, QTable):
+                raise TypeError(f"new columns for {group_name} must be an astropy.table.QTable")
+            to_write = []
+            for col in table.colnames:
+                if check_names and col not in encoded_columns:
+                    raise ValueError(f"Unrecognized column '{col}' for source type '{source_type}'. "
+                                     "Please refer to the specification in the README.")
+                if len(table[col]) != N:
+                    raise ValueError(f"Length mismatch for {group_name} column '{col}': got {len(table[col])}, expected {N}")
+                if group is not None and col in group:
+                    existing = _read_group_column(group[col])
+                    if _same_column(existing, table[col]):
+                        print(f"{group_name}/{col} already present with the same values: skipped.")
+                        continue
+                    if not overwrite:
+                        raise ValueError(f"Dataset '{col}' already exists in {group_name} with different values. "
+                                         "Use update_replace=True to replace it.")
+                to_write.append(col)
+            return to_write
 
-            # Infer N if not already set
-            if N is None:
-                # Use first column length
-                for col in new_columns.colnames:
-                    N = len(new_columns[col])
-                    break
+        cols_binaries = plan_columns(new_columns, binaries, "Binaries", check_names=True)
+        cols_astro = plan_columns(new_astro_columns, hdf.get("Astro"), "Astro", check_names=False)
 
-            # Validate all incoming columns length
-            for col in new_columns.colnames:
-                if len(new_columns[col]) != N:
-                    raise ValueError(
-                        f"Length mismatch for column '{col}': got {len(new_columns[col])}, expected {N}"
-                    )
-
-            # Create/overwrite datasets
-            for col in new_columns.colnames:
-
-                if col not in encoded_columns:
-                    raise ValueError(f"Unrecognized column '{col}' for source type '{source_type}'. Please refer to the specification in the README.")
-
-                arr = new_columns[col]
-
-                # Determine if string-like column
-                is_str_col = False
-                try:
-                    # QTable column dtype.kind may be 'U' for unicode
-                    is_str_col = getattr(arr, 'dtype', None) is not None and arr.dtype.kind == 'U'
-                except Exception:
-                    is_str_col = False
-
-                # Prepare data and unit
-                unit_str = None
-                if hasattr(arr, 'unit') and arr.unit is not None:
-                    unit_str = str(arr.unit)
-                    data_np = arr.value
-                else:
-                    data_np = np.array(arr)
-
-                # Overwrite handling
-                if col in binaries and not overwrite:
-                    raise ValueError(
-                        f"Dataset '{col}' already exists in Binaries. Use update_replace=True to replace it."
-                    )
-                if col in binaries and overwrite:
-                    del binaries[col]
-
-                if is_str_col:
-                    # Write as variable-length UTF-8 strings
-                    str_dtype = h5py.string_dtype(encoding='utf-8')
-                    dset = binaries.create_dataset(col, data=data_np.astype(object), dtype=str_dtype, compression="gzip")
-                else:
-                    dset = binaries.create_dataset(col, data=data_np, compression="gzip")
-                    if unit_str is not None:
-                        dset.attrs.create("unit", unit_str)
-
-        # Handle metadata updates
+        meta_to_write = {}
         if new_metadata is not None:
             if not isinstance(new_metadata, dict):
                 raise TypeError("new_metadata must be a dict when provided")
-            new_metadata['DateUpdate'] = datetime.now(timezone.utc).strftime("%Y-%m-%d:%H-%M-%S")
-
             for k, v in new_metadata.items():
-                if k in metadata_grp.attrs and not overwrite:
-                    raise ValueError(
-                        f"Metadata attribute '{k}' already exists. Use update_replace=True to replace it."
-                    )
-                # Create or overwrite attribute. h5py allows assignment for replace.
+                if k == "DateUpdate":
+                    continue
+                if k not in d.METADATA:
+                    raise ValueError(f"Wrong entry:'{k}' in metadata.")
+                if k in metadata_grp.attrs:
+                    if _meta_as_list(metadata_grp.attrs[k]) == _meta_as_list(v):
+                        continue
+                    if k in ("NumberBinaries", "SourceType"):
+                        raise ValueError(f"Metadata '{k}' cannot be changed by an update "
+                                         f"(file: {metadata_grp.attrs[k]!r}, new: {v!r}).")
+                    if not overwrite:
+                        raise ValueError(f"Metadata attribute '{k}' already exists with a different value "
+                                         f"({metadata_grp.attrs[k]!r} vs {v!r}). Use update_replace=True to replace it.")
+                meta_to_write[k] = v
+
+        # ---- write
+        if updating:
+            for col in cols_binaries:
+                if col in binaries:
+                    del binaries[col]
+                _write_column(binaries, col, new_columns[col])
+            if cols_astro:
+                astro_grp = hdf.require_group("Astro")
+                for col in cols_astro:
+                    if col in astro_grp:
+                        del astro_grp[col]
+                    _write_column(astro_grp, col, new_astro_columns[col])
+            for k, v in meta_to_write.items():
                 try:
                     metadata_grp.attrs[k] = v
                 except TypeError:
-                    # Fallback: cast non-serializable objects to string
                     metadata_grp.attrs[k] = str(v)
+            metadata_grp.attrs["DateUpdate"] = _now_utc()
 
-        # Handle astro column updates (no column-name or unit validation)
-        if new_astro_columns is not None:
-            if not isinstance(new_astro_columns, QTable):
-                raise TypeError("new_astro_columns must be an astropy.table.QTable when provided")
-
-            # Determine N for length validation
-            _N = N
-            if _N is None:
-                for col in new_astro_columns.colnames:
-                    _N = len(new_astro_columns[col])
-                    break
-
-            for col in new_astro_columns.colnames:
-                if _N is not None and len(new_astro_columns[col]) != _N:
-                    raise ValueError(
-                        f"Length mismatch for astro column '{col}': got {len(new_astro_columns[col])}, expected {_N}"
-                    )
-
-            # Create the Astro group if it does not exist yet
-            astro_grp = hdf.require_group("Astro")
-
-            for col in new_astro_columns.colnames:
-                arr = new_astro_columns[col]
-                is_str_col = getattr(arr, 'dtype', None) is not None and arr.dtype.kind == 'U'
-                unit_str = None
-                if hasattr(arr, 'unit') and arr.unit is not None:
-                    unit_str = str(arr.unit)
-                    data_np = arr.value
-                else:
-                    data_np = np.array(arr)
-
-                if col in astro_grp and not overwrite:
-                    raise ValueError(
-                        f"Dataset '{col}' already exists in Astro. Use update_replace=True to replace it."
-                    )
-                if col in astro_grp and overwrite:
-                    del astro_grp[col]
-
-                if is_str_col:
-                    str_dtype = h5py.string_dtype(encoding='utf-8')
-                    astro_grp.create_dataset(col, data=data_np.astype(object), dtype=str_dtype, compression="gzip")
-                else:
-                    dset = astro_grp.create_dataset(col, data=data_np, compression="gzip")
-                    if unit_str is not None:
-                        dset.attrs.create("unit", unit_str)
-
-        # After potential updates, read back into (QTable, dict)
-        # Read Binaries -> QTable with units
-        out_data = QTable()
-        for name, obj in binaries.items():
-            if not isinstance(obj, h5py.Dataset):
-                continue
-            vals = obj[()]
-            # Decode strings
-            if isinstance(vals, np.ndarray) and vals.dtype.kind in ('S', 'O'):
-                # Convert bytes/object to str
-                vals = np.array([
-                    (x.decode('utf-8') if isinstance(x, (bytes, bytearray, np.bytes_)) else ("" if x is None else str(x)))
-                    for x in vals
-                ])
-                out_data[name] = vals
-            else:
-                unit_attr = obj.attrs.get("unit", None)
-                if isinstance(unit_attr, (bytes, bytearray, np.bytes_)):
-                    unit_attr = unit_attr.decode('utf-8', errors='ignore')
-                if unit_attr:
-                    try:
-                        out_data[name] = vals * u.Unit(str(unit_attr))
-                    except Exception:
-                        # If unit parsing fails, store raw values
-                        out_data[name] = vals
-                else:
-                    out_data[name] = vals
-
-        # Read Metadata -> dict
+        # ---- read back
+        out_data = _read_group(binaries)
         out_meta: dict = {}
         for k, v in metadata_grp.attrs.items():
-            # Decode bytes if needed
-            if isinstance(v, (bytes, bytearray, np.bytes_)):
-                try:
-                    out_meta[str(k)] = v.decode('utf-8')
-                except Exception:
-                    out_meta[str(k)] = str(v)
-            else:
-                out_meta[str(k)] = v
-
-        # Read Astro group -> QTable (if present)
-        out_astro_data: QTable | None = None
+            out_meta[str(k)] = v.decode("utf-8") if isinstance(v, (bytes, bytearray, np.bytes_)) else v
         astro_grp_read = hdf.get("Astro")
-        if astro_grp_read is not None and isinstance(astro_grp_read, h5py.Group):
-            out_astro_data = QTable()
-            for name, obj in astro_grp_read.items():
-                if not isinstance(obj, h5py.Dataset):
-                    continue
-                vals = obj[()]
-                if isinstance(vals, np.ndarray) and vals.dtype.kind in ('S', 'O'):
-                    vals = np.array([
-                        (x.decode('utf-8') if isinstance(x, (bytes, bytearray, np.bytes_)) else ("" if x is None else str(x)))
-                        for x in vals
-                    ])
-                    out_astro_data[name] = vals
-                else:
-                    unit_attr = obj.attrs.get("unit", None)
-                    if isinstance(unit_attr, (bytes, bytearray, np.bytes_)):
-                        unit_attr = unit_attr.decode('utf-8', errors='ignore')
-                    if unit_attr:
-                        try:
-                            out_astro_data[name] = vals * u.Unit(str(unit_attr))
-                        except Exception:
-                            out_astro_data[name] = vals
-                    else:
-                        out_astro_data[name] = vals
+        out_astro_data = _read_group(astro_grp_read) if isinstance(astro_grp_read, h5py.Group) else None
 
-    # Generate the updated README file if updates were made
-    if new_columns is not None or new_metadata is not None or new_astro_columns is not None:
+    if updating:
         print(f"HDF5 file '{hdf5_path}' updated successfully.")
-        
-        readme_path = hdf5_path.replace(".hdf5","_readme.md")
+        readme_path = hdf5_path.replace(".hdf5", "_readme.md")
         write_hdf5_readme(hdf5_path, output_readme_path=readme_path)
         print(f"updated readme file saved to {readme_path}.")
 
     return out_data, out_meta, out_astro_data
+
+
+def _read_group_column(ds: h5py.Dataset):
+    if ds.dtype.kind in ("S", "O"):
+        return np.asarray(ds.asstr()[()], dtype=str)
+    unit = ds.attrs.get("unit", None)
+    vals = ds[()]
+    if unit is None or unit == "None":
+        return vals
+    return u.Quantity(vals, u.Unit(str(unit)), dtype=vals.dtype)
+
+
+def _same_column(a, b) -> bool:
+    """True if two columns hold the same values (units converted)."""
+    try:
+        if isinstance(a, u.Quantity) or isinstance(b, u.Quantity):
+            a = u.Quantity(a)
+            b = u.Quantity(b).to(a.unit)
+            return bool(np.array_equal(a.value, b.value, equal_nan=True))
+        return bool(np.array_equal(np.asarray(a).astype(str), np.asarray(b).astype(str)))
+    except Exception:
+        return False
 
 ########################################################################################################
 def write_hdf5_readme(
@@ -1649,52 +1592,54 @@ def write_hdf5_readme(
 ########################################################################################################
 def plot_hdf5_content(
     hdf5_file: str
-) -> None:
+) -> str:
     """
-    Plots the contents of an HDF5 file.
+    Corner plot of the numeric datasets in the Binaries group of an HDF5 catalogue.
+    The figure is saved next to the file, with extension .pdf.
 
     Args:
         hdf5_file (str): Path to the HDF5 file
+    Returns:
+        str: path of the saved figure.
     """
     data_dict = {}
     with h5py.File(hdf5_file, 'r') as hdf:
-        # List datasets and read data into a DataFrame
         print(f"Datasets in {hdf5_file}:")
-
         for dataset in hdf.keys():
             print(f"  - {dataset}")
-
             if dataset == "Binaries":
-                for k in hdf[dataset].keys():
-                    print(f"    - {k} [{hdf[dataset][k].attrs['unit']}]")
-                    # Read each dataset into a dictionary
-                    key = f"{k}[{hdf[dataset][k].attrs['unit']}]"
-                    data_dict[key] = hdf[dataset][k][:]
-
+                for k, ds in hdf[dataset].items():
+                    unit = ds.attrs.get("unit", "")
+                    print(f"    - {k} [{unit}]")
+                    if ds.dtype.kind not in ("f", "i", "u"):
+                        continue  # strings (ID, PopulationFlag) cannot be plotted
+                    values = ds[()]
+                    if np.all(values == values[0]) if len(values) else True:
+                        continue  # constant columns make degenerate histograms
+                    data_dict[f"{k}[{unit}]"] = values
             if dataset == "Metadata":
                 for k in hdf[dataset].attrs.keys():
                     print(f"    - {k}")
 
-    # Convert the dictionary into a Pandas DataFrame
     df = pd.DataFrame(data_dict)
 
     print("Plotting...")
-    # Example: Plot two columns if they exist
     pairplot = sns.pairplot(df, kind='hist', corner=True)
 
-    # Rotate the axis labels for better readability (optional)
     for ax in pairplot.axes.flatten():
-        if ax != None:
+        if ax is not None:
             ax.set_xlabel(ax.get_xlabel(), fontsize=20)
-            ax.set_ylabel(ax.get_ylabel(), fontsize=20,labelpad=150)
-            ax.xaxis.label.set_rotation(45)  # Rotate x-axis labels
-            ax.yaxis.label.set_rotation(45)   # Keep y-axis labels horizontal
+            ax.set_ylabel(ax.get_ylabel(), fontsize=20, labelpad=150)
+            ax.xaxis.label.set_rotation(45)
+            ax.yaxis.label.set_rotation(45)
 
-    plt.tight_layout()  # Adjust layout to prevent overlap
+    plt.tight_layout()
 
-    figname = hdf5_file.split(".")[0]+".pdf"
+    figname = os.path.splitext(hdf5_file)[0] + ".pdf"
     plt.savefig(figname)
-    print(figname,"saved.")
+    plt.close("all")
+    print(figname, "saved.")
+    return figname
 
 ########################################################################################################
 ########################################################################################################
@@ -1750,7 +1695,12 @@ def extract_units(
         else:
             if VERBOSE:
                 print(f"Applying unit '{units[var]}' to column '{var}'")
-            data[var] *= units[var]
+            values = np.asarray(data[var])
+            if values.dtype.kind in ("i", "u") and units[var] == u.dimensionless_unscaled:
+                # keep integer columns (e.g. ID) as integers: a plain multiplication would turn them into floats
+                data[var] = u.Quantity(values, units[var], dtype=values.dtype)
+            else:
+                data[var] *= units[var]
 
 ########################################################################################################
 def read_data_file(
@@ -1919,7 +1869,12 @@ def parse_metadata_file(
     Key: Value
     or
     Key = Value
-    Lines starting with '#' are treated as comments and ignored.
+    Lines starting with '#' are treated as comments and ignored (except inside Description).
+    Values containing ';' are split into lists (e.g. 'Owners: Person1; Person2').
+    The Description can span multiple lines: enclose it in triple double quotes
+    (Description: \"\"\"...\"\"\"), recommended, or in single double quotes (Description: "...", the
+    description then ends at the first line ending with a double quote). Inside the Description,
+    empty lines, lines starting with '#' and indentation are preserved.
     Parameters:
         filepath (str): Path to the metadata file.
     Returns:
@@ -1930,26 +1885,23 @@ def parse_metadata_file(
 
     metadata = {}
     with open(filepath, 'r', encoding='utf-8') as file:
-        collecting_description = False
+        closing = None  # closing delimiter of the Description being collected ('"""' or '"')
         description_lines = []
-        for line in file:
-            line = line.strip()
-            if not line or line.startswith('#'):
-                continue  # Skip empty lines and comments
-
-            if collecting_description:
-                # Look for closing quote
-                if line.endswith('"'):
-                    description_lines.append(line[:-1])  # Remove ending quote
+        for raw_line in file:
+            if closing is not None:
+                line = raw_line.rstrip()
+                if line.endswith(closing):
+                    description_lines.append(line[: -len(closing)])
                     metadata['Description'] = ['\n'.join(description_lines)]
-                    # print(description_lines)
-                    # print(metadata['Description'])
-                    # exit()
-                    collecting_description = False
+                    closing = None
                     description_lines = []
                 else:
                     description_lines.append(line)
                 continue
+
+            line = raw_line.strip()
+            if not line or line.startswith('#'):
+                continue  # Skip empty lines and comments
 
             match = re.match(r'^(\w+)\s*[:=]\s*(.+)$', line)
             if match:
@@ -1961,15 +1913,21 @@ def parse_metadata_file(
                     warnings.warn(f"Unrecognized key '{key}' in {filepath} file.")
                     continue
 
-                if key == 'Description' and value.startswith('"'):
-                    # Multi-line description, start collecting
-                    if value.endswith('"') and len(value) > 1:
-                        # Description is all on one line
-                        metadata['Description'] = value[1:-1]
+                if key == 'Description':
+                    for delimiter in ('"""', '"'):
+                        if value.startswith(delimiter):
+                            break
                     else:
-                        description_lines.append(value[1:])  # Remove starting quote
-                        collecting_description = True
-                    continue
+                        delimiter = None
+                    if delimiter is not None:
+                        body = value[len(delimiter):]
+                        if body.endswith(delimiter) and len(body) >= len(delimiter):
+                            # Description is all on one line
+                            metadata['Description'] = body[: -len(delimiter)]
+                        else:
+                            description_lines.append(body)
+                            closing = delimiter
+                        continue
 
                 # Convert to list if value contains semicolons
                 if ';' in value and key != 'Description':
@@ -1979,7 +1937,11 @@ def parse_metadata_file(
             else:
                 warnings.warn(f"Invalid line format: '{line}'")
 
+    if closing is not None:
+        raise ValueError(f"Description in {filepath} is not closed: add {closing} at the end of it.")
+
     return metadata
+
 
 def parse_header_file(
     filepath: str, 

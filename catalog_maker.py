@@ -35,6 +35,7 @@ import atexit
 import os
 import re
 import tempfile
+import uuid
 import numpy as np
 import pandas as pd
 import h5py
@@ -49,17 +50,19 @@ from func import (
     read_or_update_hdf5,
     write_hdf5_readme,
     set_verbose_true,
+    set_verbose,
 )
 
 # -------------------------------------------------------------------------
 # Temporary-file helpers (for interactive / notebook usage)
 # -------------------------------------------------------------------------
 _TEMP_FILES = []
-_TEMP_ID = 0#np.random.randint(0, 1_000_000)
+_TEMP_ID = "0"
 
 def _generate_temp_id():
+    """New unique id for a batch of temp files (independent of the numpy random state)."""
     global _TEMP_ID
-    _TEMP_ID = np.random.randint(0, 1_000_000)
+    _TEMP_ID = uuid.uuid4().hex[:12]
 
 def _register_temp_file(path):
     """Register a temporary file path for cleanup at process exit."""
@@ -193,18 +196,31 @@ def write_temp_metadata_dict(
         os.makedirs("tmp")
     path = f"tmp/catalog_meta_{_TEMP_ID}.txt"
 
-    # Write key: value lines. Preserve multi-line Description if present by enclosing in double quotes.
+    # Write key: value lines. Lists become 'a; b'; the Description is enclosed in triple double
+    # quotes so that it can span multiple lines and contain quotes, '#' and empty lines.
     with open(path, "w", encoding="utf-8") as f:
         for k, v in meta.items():
-            # If value is a list, join with comma and space
-            if isinstance(v, (list, tuple)):
-                line_val = "; ".join(map(str, v))
+            if isinstance(v, np.ndarray):
+                v = v.tolist()
+            if isinstance(v, np.generic):
+                v = v.item()
+            if isinstance(v, bytes):
+                v = v.decode("utf-8")
+            if k == "Description":
+                if isinstance(v, (list, tuple)):
+                    v = "\n".join(map(str, v))
+                if '"""' in str(v):
+                    raise ValueError('The Description cannot contain triple double quotes (""").')
+                line_val = f'"""{v}"""'
+            elif isinstance(v, (list, tuple)):
+                items = [str(x.decode("utf-8") if isinstance(x, bytes) else x) for x in v]
+                if any(";" in x for x in items):
+                    raise ValueError(f"Metadata '{k}': list items cannot contain ';' (used as list separator): {items}")
+                line_val = "; ".join(items)
             else:
                 line_val = str(v)
-            # If the key is Description and contains newlines, ensure double quotes
-            if k.lower() == "description" and "\n" in line_val:
-                # Enclose in double quotes as requested in README
-                line_val = f"\"{line_val}\""
+                if "\n" in line_val:
+                    raise ValueError(f"Metadata '{k}' cannot span multiple lines (only the Description can).")
             f.write(f"{k}: {line_val}\n")
 
     _register_temp_file(path)
@@ -348,87 +364,103 @@ def write_temp_inputs(
 
 ###########################################################################################
 ###########################################################################################
-def merge_hdf5(files, output, data_groups=("Binaries", "Astro")):
+def merge_hdf5(files, output, data_groups=("Binaries", "Astro"), delete_inputs=True):
     """
-    Merge a list of HDF5 files into a single output file.
+    Merge a list of HDF5 catalogues (e.g. chunks of the same catalogue) into a single output file.
 
     Parameters
     ----------
-    files       : list of str  -- input file paths to merge
-    output      : str          -- path of the merged output file
-    data_groups : tuple of str -- groups containing datasets to append;
-                                  defaults to ("Binaries", "Astro").
-                                  The "Metadata" group (attributes only) is
-                                  always copied from the first file.
+    files         : list of str  -- input file paths to merge, in order
+    output        : str          -- path of the merged output file
+    data_groups   : tuple of str -- groups containing datasets to append; defaults to ("Binaries", "Astro").
+                                    The "Metadata" group (attributes only) is copied from the first file,
+                                    with NumberBinaries set to the total number of rows.
+    delete_inputs : bool         -- delete the input files (and their _readme.md) after a successful merge.
+
+    All files are checked before writing: they must contain the same datasets in each group, the
+    same SourceType and CommonDatasetName, and consistent row counts.
     """
+    files = list(files)
+    if not files:
+        raise ValueError("No files to merge.")
+    if os.path.abspath(output) in {os.path.abspath(f) for f in files}:
+        raise ValueError("The output file cannot be one of the input files.")
 
-    def copy_attributes(src, dst, total_rows=None):
-        for key, val in src.attrs.items():
-            if key == "NumberBinaries":
-                # This attribute will be updated to reflect the total number of rows after merging, so we skip copying it from the first file
-                if total_rows is not None:
-                    dst.attrs[key] = total_rows
-            else:   
-                dst.attrs[key] = val
+    # ── 0. Check that the files are compatible ──────────────────────────────
+    def describe(fname):
+        with h5py.File(fname, "r") as f:
+            groups = {g: sorted(f[g].keys()) for g in data_groups if g in f and len(f[g].keys()) > 0}
+            rows = {g: {f[g][k].shape[0] for k in f[g].keys()} for g in groups}
+            meta = {k: f["Metadata"].attrs.get(k) for k in ("SourceType", "CommonDatasetName")}
+        for g, r in rows.items():
+            if len(r) != 1:
+                raise ValueError(f"{fname}: datasets in group '{g}' have different lengths {sorted(r)}.")
+        return groups, {g: r.pop() for g, r in rows.items()}, meta
 
-    # Astro group is optional, so we check if it exists in the first file before trying to copy attributes
-    astro_group_exists = False
-    with h5py.File(files[0], "r") as f:
-        astro_group_exists = "Astro" in f and len(f["Astro"].keys()) > 0
-
-    if "Astro" in data_groups and not astro_group_exists:
-        print("Warning: 'Astro' group specified for merging but not found in the first file. It will be skipped.")
-        data_groups = tuple(g for g in data_groups if g != "Astro")
-
-    with h5py.File(output, "w") as out:
-
-        # ── 1. Data groups: flat, datasets only, appended across all files ───
-        for group_name in data_groups:
-
-            with h5py.File(files[0], "r") as f:
-                copy_attributes(f[group_name], out.create_group(group_name))
-                dataset_names = list(f[group_name].keys())
-
-            for ds_name in dataset_names:
-                full_path = f"{group_name}/{ds_name}"
-                offset    = 0
-
-                for i, fname in enumerate(files):
-                    with h5py.File(fname, "r") as f:
-                        chunk = f[full_path][()]
-                        n     = chunk.shape[0]
-
-                        if i == 0:
-                            ds = out.create_dataset(
-                                full_path,
-                                data     = chunk,
-                                maxshape = (None,) + chunk.shape[1:],
-                                chunks   = True,
-                            )
-                            copy_attributes(f[full_path], ds)
-                        else:
-                            out[full_path].resize(offset + n, axis=0)
-                            out[full_path][offset : offset + n] = chunk
-
-                        offset += n
-
-        # ── 2. Metadata: attributes only, first file is enough with the exeption of updating the NumberBinaries attribute ────────────────
-
-        # find the total number of rows in the merged datasets (assuming all datasets in the group have the same number of rows)
-        total_rows = offset
-
-        with h5py.File(files[0], "r") as f:
-            copy_attributes(f["Metadata"], out.create_group("Metadata"), total_rows=total_rows)
-
-    # ── 3. Write README for the merged file ───────────────────────────────────────────────
-    readme_path = output.replace(".hdf5","_readme.md")
-    write_hdf5_readme(output, output_readme_path=readme_path)
-    print(f"updated readme file saved to {readme_path}.")
-
-    # ── 4. Delete input files only after the output is safely written ─────────
+    ref_groups, _, ref_meta = describe(files[0])
+    total_rows = 0
     for fname in files:
-        os.remove(fname) # remove input file
-        os.remove(fname.replace(".hdf5", "_readme.md")) # remove corresponding readme if exists
+        groups, rows, meta = describe(fname)
+        if groups.keys() != ref_groups.keys():
+            raise ValueError(f"{fname} has groups {sorted(groups)}, {files[0]} has {sorted(ref_groups)}.")
+        for g in groups:
+            if groups[g] != ref_groups[g]:
+                diff = sorted(set(groups[g]) ^ set(ref_groups[g]))
+                raise ValueError(f"Group '{g}' of {fname} does not have the same datasets as {files[0]}: {diff}")
+        if meta != ref_meta:
+            raise ValueError(f"{fname} has {meta}, {files[0]} has {ref_meta}.")
+        total_rows += rows.get("Binaries", 0)
+
+    def copy_attributes(src, dst):
+        for key, val in src.attrs.items():
+            dst.attrs[key] = val
+
+    # ── 1. Data groups: datasets appended across all files ──────────────────
+    try:
+        with h5py.File(output, "w") as out:
+            for group_name, dataset_names in ref_groups.items():
+                with h5py.File(files[0], "r") as f:
+                    copy_attributes(f[group_name], out.create_group(group_name))
+                for ds_name in dataset_names:
+                    full_path = f"{group_name}/{ds_name}"
+                    offset = 0
+                    for i, fname in enumerate(files):
+                        with h5py.File(fname, "r") as f:
+                            src = f[full_path]
+                            chunk = src[()]
+                            n = chunk.shape[0]
+                            if i == 0:
+                                ds = out.create_dataset(full_path, data=chunk, dtype=src.dtype,
+                                                        maxshape=(None,) + chunk.shape[1:], chunks=True,
+                                                        compression="gzip")
+                                copy_attributes(src, ds)
+                            else:
+                                out[full_path].resize(offset + n, axis=0)
+                                out[full_path][offset: offset + n] = chunk
+                            offset += n
+
+            # ── 2. Metadata: from the first file, with the total number of rows ──
+            with h5py.File(files[0], "r") as f:
+                meta = out.create_group("Metadata")
+                copy_attributes(f["Metadata"], meta)
+                meta.attrs["NumberBinaries"] = total_rows
+    except Exception:
+        if os.path.exists(output):
+            os.remove(output)
+        raise
+
+    # ── 3. Write README for the merged file ──────────────────────────────────
+    readme_path = output.replace(".hdf5", "_readme.md")
+    write_hdf5_readme(output, output_readme_path=readme_path)
+    print(f"Merged {len(files)} files ({total_rows} binaries) into {output}; readme saved to {readme_path}.")
+
+    # ── 4. Delete input files only after the output is safely written ────────
+    if delete_inputs:
+        for fname in files:
+            os.remove(fname)
+            readme = fname.replace(".hdf5", "_readme.md")
+            if os.path.exists(readme):
+                os.remove(readme)
 
 
 ###########################################################################################
@@ -451,133 +483,119 @@ def process_catalog(
     update: bool = False,
     update_replace: bool = False,
     verbose: bool = False,
-) -> None:
+):
     """
     Programmatic entrypoint that performs the same operations as main().
 
+    Modes (exactly one):
+      - create (default): needs input_data, input_metadata and output. The file is written to
+        `<output without .hdf5>_<CommonDatasetName>.hdf5`.
+      - read: needs only `read` (exact path of an existing catalogue).
+      - update / update_replace: needs input_data, input_metadata and output, where output is the
+        exact path of an existing catalogue (e.g. the `..._<CommonDatasetName>.hdf5` written by create).
+
     All file inputs (input_data, input_metadata, input_header, input_data_astro) must be
     file path strings because downstream functions in func.py expect to read files.
+    Use write_temp_inputs() to create them from in-memory objects.
 
-    Parameters are the same as the CLI flags.
+    Returns (data QTable, metadata dict, astro QTable or None).
     """
-    # Validate that inputs are strings (paths). This keeps behavior identical to CLI mode.
-    if not isinstance(input_data, str) or not isinstance(input_metadata, str):
-        raise TypeError(
-            "input_data and input_metadata must be file path strings. "
-            "If you have in-memory data, use write_temp_inputs() to create temporary files."
-        )
+    set_verbose(verbose)
 
-    # fix seed of random numbers
-    np.random.seed(int(randomstate))
+    # ---------------------------------------------------------------- choose and check the mode
+    if update and update_replace:
+        raise ValueError("Choose only one of update and update_replace.")
 
-    # Set verbosity via func.set_verbose_true() if requested
-    if verbose:
-        try:
-            set_verbose_true()
-        except Exception:
-            pass
-
-    ######################################################################################
-    if (input_data is not None 
-        and input_metadata is not None 
-        and output is not None
-        and read is None 
-        and not(update) 
-        and not(update_replace)
-        ):
-        # Load user data (delegates to func.load_user_data which expects paths)
-        print(f"\nLoading metadata from {input_metadata} ...")
-        print(f"\nLoading data from {input_data}...")
-        if input_data_astro:
-            print(f"\nLoading additional astrophysical data from {input_data_astro}...")
-        
-        user_data, user_metadata, astro_data = load_user_data(input_data, input_metadata, sourcetype, input_data_astro)
-
-        # Standardize and validate data
-        print("\nValidating and standardizing data...")
-        if input_header:
-            print(f"Getting header info from {input_header}...")
-            standardized_data, standardized_metadata = standardize_data(
-                user_data, user_metadata, sourcetype, input_header
+    if read is not None:
+        extra = {"input_data": input_data, "input_metadata": input_metadata, "output": output,
+                 "input_header": input_header, "input_data_astro": input_data_astro}
+        extra = [k for k, v in extra.items() if v is not None]
+        if update or update_replace or extra:
+            raise ValueError(f"Read mode takes only `read`; do not combine it with update or {extra}.")
+        mode = "read"
+    else:
+        mode = "update" if (update or update_replace) else "create"
+        needed = {"input_data": input_data, "input_metadata": input_metadata, "output": output}
+        missing = [k for k, v in needed.items() if v is None]
+        if missing:
+            raise ValueError(
+                f"{mode.capitalize()} mode needs input_data, input_metadata and output; missing: {missing}. "
+                "To read an existing catalogue use read=<path>."
             )
-        else:
-            standardized_data, standardized_metadata = standardize_data(
-                user_data, user_metadata, sourcetype
+        not_paths = [k for k, v in {**needed, "input_header": input_header, "input_data_astro": input_data_astro}.items()
+                     if v is not None and not isinstance(v, str)]
+        if not_paths:
+            raise TypeError(
+                f"{not_paths} must be file path strings. "
+                "If you have in-memory data, use write_temp_inputs() to create temporary files."
             )
 
-        # Complete dataframe with columns that are needed by waveform
-        standardized_data, standardized_metadata = validate_and_complete_data(standardized_data, standardized_metadata, sourcetype)
+    try:
+        ######################################################################################
+        if mode == "create":
+            print(f"\nLoading metadata from {input_metadata} ...")
+            print(f"\nLoading data from {input_data}...")
+            if input_data_astro:
+                print(f"\nLoading additional astrophysical data from {input_data_astro}...")
+            user_data, user_metadata, astro_data = load_user_data(input_data, input_metadata, sourcetype, input_data_astro)
 
-        # Save the standardized data to an HDF5 file
-        print(f"\nSaving standardized data to {output}...")
-        save_to_hdf5(standardized_data, standardized_metadata, output, sourcetype, astro_data)
+            print("\nValidating and standardizing data...")
+            if input_header:
+                print(f"Getting header info from {input_header}...")
+            standardized_data, standardized_metadata = standardize_data(user_data, user_metadata, sourcetype, input_header)
 
-        # Plot the contents of the HDF5 file (if requested)
-        if plot:
-            print(f"\nPlotting the contents of {output}...")
-            plot_hdf5_content(output)
+            # Complete dataframe with columns that are needed by waveform.
+            # A local RandomState gives the same numbers as np.random.seed(randomstate) did,
+            # without touching the global numpy random state.
+            rng = np.random.RandomState(int(randomstate))
+            standardized_data, standardized_metadata = validate_and_complete_data(
+                standardized_data, standardized_metadata, sourcetype, rng=rng
+            )
 
-        return_data, return_metadata, return_astro_data = standardized_data, standardized_metadata, astro_data
+            print(f"\nSaving standardized data to {output}...")
+            out_path = save_to_hdf5(standardized_data, standardized_metadata, output, sourcetype, astro_data)
 
-    ######################################################################################
-    if (read is not None 
-        and input_data is None 
-        and input_metadata is None
-        and output is None
-        and not(update)
-        and not(update_replace)
-        ):
-        # Read contents of existing HDF5 file
-        print(f"\nReading contents of existing HDF5 file {read}...")
+            if plot:
+                print(f"\nPlotting the contents of {out_path}...")
+                plot_hdf5_content(out_path)
 
-        return_data, return_metadata, return_astro_data = read_or_update_hdf5(read, sourcetype)
+            return standardized_data, standardized_metadata, astro_data
 
-        if plot:
-            print(f"\nPlotting the contents of {read}...")
-            plot_hdf5_content(read)
+        ######################################################################################
+        if mode == "read":
+            print(f"\nReading contents of existing HDF5 file {read}...")
+            result = read_or_update_hdf5(read, sourcetype)
+            if plot:
+                print(f"\nPlotting the contents of {read}...")
+                plot_hdf5_content(read)
+            return result
 
-    ######################################################################################
-    if ((update or update_replace) 
-        and not(read)
-        ):
-
+        ######################################################################################
+        # update / update_replace
         if not os.path.exists(output):
-            raise FileNotFoundError(f"HDF5 file not found: {output}. Plaease provide a valid existing file to update.")
-
-        if input_data is None or input_metadata is None or output is None:
-            raise ValueError(f"To update an existing HDF5 file, please provide --input_data (provided:{input_data}), --input_metadata (provided:{input_metadata}), and --output (provided:{output}).")
-
+            raise FileNotFoundError(
+                f"HDF5 file to update not found: {output}. Give the exact path of the existing catalogue "
+                "(create mode writes '<output>_<CommonDatasetName>.hdf5')."
+            )
         print(f"\nUpdating existing HDF5 file {output} with new data from {input_data} and metadata from {input_metadata}...")
-
-        # Load user data (delegates to func.load_user_data which expects paths)
-        print(f"\nLoading metadata from {input_metadata} and data from {input_data}...")
         new_user_data, new_user_metadata, astro_data = load_user_data(input_data, input_metadata, sourcetype, input_data_astro)
 
-        # Standardize data
         print("\nValidating and standardizing data...")
         if input_header:
             print(f"Getting header info from {input_header}...")
-            standardized_data, standardized_metadata = standardize_data(
-                new_user_data, new_user_metadata, sourcetype, input_header
-            )
-        else:
-            standardized_data, standardized_metadata = standardize_data(
-                new_user_data, new_user_metadata, sourcetype
-            )
+        standardized_data, standardized_metadata = standardize_data(new_user_data, new_user_metadata, sourcetype, input_header)
 
-        return_data, return_metadata, return_astro_data = read_or_update_hdf5(output, sourcetype, standardized_data, standardized_metadata, overwrite=update_replace, new_astro_columns=astro_data)
-
+        result = read_or_update_hdf5(output, sourcetype, standardized_data, standardized_metadata,
+                                     overwrite=update_replace, new_astro_columns=astro_data)
         if plot:
             print(f"\nPlotting the contents of updated file {output}...")
             plot_hdf5_content(output)
+        return result
 
-    ######################################################################################
-    if len(_TEMP_FILES) > 0:
-        print("\nCleaning up temporary files in tmp/...")
-        # Cleanup temporary files created during this process (if any)
-        _cleanup_temp_files()
-
-    return return_data, return_metadata, return_astro_data
+    finally:
+        if len(_TEMP_FILES) > 0:
+            print("\nCleaning up temporary files in tmp/...")
+            _cleanup_temp_files()
 
 ###########################################################################################
 ###########################################################################################
@@ -590,7 +608,7 @@ def main():
     )
     parser.add_argument(
         "--sourcetype",
-        required=True,
+        required=False,
         choices=[
             "MBHB",
             "EMRI",
@@ -600,7 +618,7 @@ def main():
             "StellarBinaryBHNS",
             "StellarBinaryNSWD",
         ],
-        help="The type of the source (e.g., MBHB, EMRI etc.).",
+        help="The type of the source (e.g., MBHB, EMRI etc.). Required except with --read, where it is taken from the file.",
     )
     parser.add_argument(
         "--input_data",
@@ -644,22 +662,21 @@ def main():
     )
 
     args = parser.parse_args()
-    if args.input_data is None and args.input_metadata is None and args.read is None:
-        parser.error("--input_data and --input_metadata are required unless --read is specified.")
-
-    if args.input_data is not None and args.input_metadata is not None and args.read is not None:
-        parser.error("--read is specified, no need to provide --input_data or --input_metadata. Just provide --read <file>.")
-
+    if args.read is None and args.sourcetype is None:
+        parser.error("--sourcetype is required unless --read is specified.")
+    if args.read is None and (args.input_data is None or args.input_metadata is None or args.output is None):
+        parser.error("--input_data, --input_metadata and --output are required unless --read is specified.")
+    if args.read is not None and any(v is not None for v in (args.input_data, args.input_metadata, args.output, args.input_header, args.input_data_astro)):
+        parser.error("--read takes only the file to read (and optionally --sourcetype, --plot, --verbose).")
     if args.read is not None and (args.update or args.update_replace):
         parser.error("--read cannot be used together with --update or --update_replace.")
-
     if args.update and args.update_replace:
         parser.error("Please provide only one of --update or --update_replace.")
 
     for name, value in vars(args).items():
         print(f"{name} = {value!r}")
 
-    processed_data = process_catalog(
+    process_catalog(
         sourcetype=args.sourcetype,
         input_data=args.input_data,
         input_metadata=args.input_metadata,

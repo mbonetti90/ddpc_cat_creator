@@ -1,8 +1,9 @@
+CommonDatasetName: template
 Version: 0.0
-Owners: Person1, Person2
-Contributors: Person3, Person4
-Emails: Person1@mail.com, Person2@mail.com
-References: DOI1, DOI2
+Owners: Person1; Person2
+Contributors: Person3; Person4
+Emails: Person1@mail.com; Person2@mail.com
+References: DOI1; DOI2
 Website: www.random.com
 Description: "Info about content, please provide information. Put this field into **double quotes**, since it can span multiple lines."
 Waveform: XXX

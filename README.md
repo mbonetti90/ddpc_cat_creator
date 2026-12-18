@@ -9,6 +9,8 @@ This project provides a standardized framework to convert heterogeneous gravitat
 - **`catalog_maker.py`**: Main script to execute the full pipeline — loading, validating, completing, saving the data, and reading/updating existing HDF5 catalogs.  
 - **`func.py`**: Core utilities to validate, standardize, complete, export, read, and update data.  
 - **`define.py`**: Centralized configuration for required/optional columns and units for each supported source type.
+- **`update_readme_schema.py`**: regenerates the column specification at the end of this README from `define.py`.
+- **`tests/`**: regression tests (`python -m pytest tests`).
 
 ---
 
@@ -111,25 +113,33 @@ OrbitalFrequencySourceFrame: col3[Hz]
 ```
 
 
-Additional information have to be specified into a file to be read as metadata. File has config file format, i.e. key-value structure, use `:` or `=` to link key to value in each line. Example below:
+Additional information have to be specified into a file to be read as metadata. File has config file format, i.e. key-value structure, use `:` or `=` to link key to value in each line. Lists are separated by `;`. Example below:
 ```
+CommonDatasetName: mojito-heavy
 Version: 0.0
-Owners: Person1, Person2
-Contributors: Person3, Person4
-Emails: Person1@mail.com, Person2@mail.com
-References: DOI1, DOI2
+Owners: Person1; Person2
+Contributors: Person3; Person4
+Emails: Person1@mail.com; Person2@mail.com
+References: DOI1; DOI2
 Website: www.random.com
-Description: "Info about content, please provide information. Put this field into **double quotes**, since it can span multiple lines."
+Description: """Info about content, please provide information.
+It can span multiple lines, contain "quotes", empty lines and markdown."""
 Waveform: XXX
 SkyCoordinateSystem: Equatorial
 ```
 
 Example files are provided into the `template_files` folder.
 
-Note1: `Description` field must be enclosed in double quotes, avoiding using them in it, use single quotes. This implementation ensures
-that the field can span multiple lines in the metadata file (i.e. long human readable description).
+Note1: `CommonDatasetName` (e.g. `mojito-light`, `mojito-heavy`) is required: it is stored in the metadata and appended to the output file name.
 
-Note2: in case of a input csv file, the delimiter is automatically guessed from the context. To avoid issue you might want to stick to common delimiters, like space, tab or comma.
+Note2: the `Description` field can span multiple lines if it is enclosed in triple double quotes `"""..."""` (recommended: inside it, empty lines, lines starting with `#`, indentation and quotes are preserved).
+Enclosing it in single double quotes `"..."` still works, but then the description ends at the first line ending with `"`.
+
+Note3: `SkyCoordinateSystem` must be `Equatorial` or `Ecliptic`. `NumberBinaries`, `SourceType`, `DateCreation` and `LISA_EPOCH_TCB` are filled in by the code.
+
+Note4: in case of a input csv file, the delimiter is automatically guessed from the context. To avoid issue you might want to stick to common delimiters, like space, tab or comma.
+
+Note5: when a header file is given, only the columns listed in it are read; the other columns of the input data are ignored (with a warning).
 
 Data passed to update an existing HDF5 file uses the same inputs as for creation (dataset, metadata, optional header). The only difference is selecting the update mode via `--update` (append missing columns) or `--update_replace` (append and replace matching columns). See the commands in the next sections.
 
@@ -155,10 +165,12 @@ usage: catalog_maker.py [-h] --sourcetype
 ```
 
 Action modes:
-- Create: process input data/metadata and create a new HDF5 catalog.
-- Read-only: load and print/list content of an existing HDF5 without modifying it.
-- Update (append): add new columns found in the provided input that are missing in an existing HDF5; existing datasets are preserved.
-- Update (replace): add new columns and replace datasets with the same names.
+- Create: process input data/metadata and create a new HDF5 catalog. `--output X.hdf5` writes `X_<CommonDatasetName>.hdf5` (and its README).
+- Read-only: load and print/list content of an existing HDF5 without modifying it. `--read` takes the exact file path; `--sourcetype` is optional (taken from the file).
+- Update (append): add new columns and metadata entries that are missing in an existing HDF5; existing datasets are preserved. Columns or metadata entries already present with the same values are skipped; with different values the update stops.
+- Update (replace): as append, but datasets and metadata entries with the same names are replaced.
+
+For both update modes `--output` is the exact path of the existing file (e.g. `X_<CommonDatasetName>.hdf5`), everything is checked before the file is modified, `DateUpdate` is set, and derived quantities are not recomputed.
 
 Create:
 ```bash
@@ -175,7 +187,7 @@ python catalog_maker.py --sourcetype <SourceType> --read <existing_file.hdf5> [-
 ```
 Practical example:
 ```bash
-python catalog_maker.py --sourcetype MBHB --read test_output.hdf5
+python catalog_maker.py --read test_output_mojito-heavy.hdf5
 ```
 
 Update (append missing columns):
@@ -184,7 +196,7 @@ python catalog_maker.py --sourcetype <SourceType> --input_data <input_file> --in
 ```
 Practical example:
 ```bash
-python catalog_maker.py --sourcetype MBHB --input_data extra_columns.txt --input_metadata extra_meta.txt --output test_output.hdf5 --update
+python catalog_maker.py --sourcetype MBHB --input_data extra_columns.txt --input_metadata extra_meta.txt --output test_output_mojito-heavy.hdf5 --update
 ```
 
 Update-and-replace (overwrite matching columns):
@@ -193,7 +205,7 @@ python catalog_maker.py --sourcetype <SourceType> --input_data <input_file> --in
 ```
 Practical example:
 ```bash
-python catalog_maker.py --sourcetype MBHB --input_data replacement_columns.txt --input_metadata replacement_meta.txt --output test_output.hdf5 --update_replace
+python catalog_maker.py --sourcetype MBHB --input_data replacement_columns.txt --input_metadata replacement_meta.txt --output test_output_mojito-heavy.hdf5 --update_replace
 ```
 
 Arguments explanation:
@@ -204,7 +216,7 @@ Arguments explanation:
 - `--input_header`: (Optional) Path to input file with header info (.txt; config file format key-value structure, use : or = to link key to value in each line). 
 - `--output`: (Optional) Path to output `.hdf5` file. For update modes, this must be an existing file to modify.
 - `--plot`: (Optional) Generate plots of datasets in the HDF5.  
-- `--randomstate`: (Optional) Seed for reproducible completion of missing optional fields (default: 42).  
+- `--randomstate`: (Optional) Seed for reproducible completion of missing optional fields (default: 42). The global numpy random state is not modified.  
 - `--verbose`: (Optional) Increase output verbosity.
 - `--read`: (Optional) Read-only mode; supply the HDF5 file path as value.
 - `--update`: (Optional) Update by appending missing columns from provided input.
@@ -249,18 +261,25 @@ header_mapping = {
     'OrbitalFrequencySourceFrame': 'f[Hz]'
 }
 
-# Create temporary files and run the pipeline
-data_path, meta_path, header_path = write_temp_inputs(df, metadata, header_mapping)
-process_catalog(
+# Create temporary files and run the pipeline (the 4th value is the optional astro-data file)
+data_path, meta_path, header_path, astro_path = write_temp_inputs(df, metadata, header_mapping)
+data, meta, astro = process_catalog(
     sourcetype="MBHB",
     input_data=data_path,
     input_metadata=meta_path,
     input_header=header_path,  # None if no header mapping needed
-    output="my_catalog.h5",
+    output="my_catalog.hdf5",  # written as my_catalog_<CommonDatasetName>.hdf5
     plot=False,
     verbose=False
 )
+
+# read it back
+data, meta, astro = process_catalog(sourcetype="MBHB", read="my_catalog_mojito-heavy.hdf5")
 ```
+
+Big catalogues can be processed in chunks (one `process_catalog` call per chunk, with a different `randomstate`) and merged with
+`merge_hdf5(list_of_files, output="catalog.hdf5")`. The files are checked for consistency before merging; by default they are deleted
+after a successful merge (`delete_inputs=False` keeps them).
 
 Further examples provided in a Jupyter notebook `example_cat_maker.ipynb`.
 
@@ -307,7 +326,8 @@ Further examples provided in a Jupyter notebook `example_cat_maker.ipynb`.
     - Expected Units  
     - Sampling Instructions for filling missing optional columns:  
       - `uniform`: Sample uniformly within a range.  
-      - `cos_uniform`: Sample cos(θ)-uniformly (for angles on a sphere).  
+      - `cos_uniform`: θ = arccos(x), x uniform: polar angles in [0, π].  
+      - `sin_uniform`: θ = arcsin(x), x uniform: latitudes in [-π/2, π/2].  
 
 ### 5. HDF5 Output Structure
 
@@ -316,7 +336,7 @@ Each generated `.hdf5` file has the following structure with two groups:
 |-- Binaries
 
     - A dataset per column (e.g., PrimaryMassSourceFrame, LuminosityDistance).  
-    - Attributes on each dataset indicating its unit (Astropy format).  
+    - Attributes on each dataset indicating its unit (Astropy format, '' for dimensionless; string columns such as `ID` or `PopulationFlag` have no unit). Every column has the unit given in `define.py`.  
 
 |-- Metadata
 
@@ -336,9 +356,14 @@ A README file is also generated alongside the HDF5 file, summarizing its content
 ------------------------------------------------------------------------------------
 # Dataset Columns Specification
 
-Below you can find the required and optional columns for different source types in the dataset.  
+<!-- This section is generated from define.py by update_readme_schema.py: do not edit it by hand. -->
+
+Below you can find the required and optional columns for different source types in the dataset.
 Each column is associated with a physical **unit**, and can be a required column or an optional column.
-In this second case, if a dataset for a certain quantity is not provided and a **sampling method** and a **range** are defined, the values are drawn randomly according to a prescribed distribution (e.g. `InclinationAngle` is drawn from flat distribution of it cosine).
+In this second case, if a dataset for a certain quantity is not provided and a **sampling method** and a **range** are defined, the values are drawn randomly:
+- `uniform`: value drawn uniformly in the range;
+- `cos_uniform`: value = arccos(x), x uniform in the range: polar angles in [0, π] of an isotropic orientation (e.g. `InclinationAngle`);
+- `sin_uniform`: value = arcsin(x), x uniform in the range: latitudes in [-π/2, π/2] of an isotropic sky position (e.g. `Declination`).
 
 Note on sky coordinates: both Ecliptic (Mean) and Equatorial coordinates are supported. You can provide either one of them, and the missing one will be computed automatically from the one provided. Ecliptic coordinates (unless otherwise specified) are referred to the Mean Ecliptic of J2000.0 by default (see https://docs.astropy.org/en/stable/api/astropy.coordinates.BarycentricMeanEcliptic.html#astropy.coordinates.BarycentricMeanEcliptic).
 
@@ -377,21 +402,23 @@ Note on sky coordinates: both Ecliptic (Mean) and Equatorial coordinates are sup
 - `SecondarySpinCompZ` (unit: –)  
 - `PhaseReferenceSourceFrame` (unit: rad)  
 - `EclipticLongitude` (unit: rad, sampling: uniform, range: [0, 2π])  
-- `EclipticLatitude` (unit: rad, sampling: cos_uniform, range: [-1, 1])  
+- `EclipticLatitude` (unit: rad, sampling: sin_uniform, range: [-1, 1])  
 - `RightAscension` (unit: rad, sampling: uniform, range: [0, 2π])  
-- `Declination` (unit: rad, sampling: cos_uniform, range: [-1, 1])  
+- `Declination` (unit: rad, sampling: sin_uniform, range: [-1, 1])  
 - `InclinationAngle` (unit: rad, sampling: cos_uniform, range: [-1, 1])  
-- `PolarisationAngle` (unit: rad, sampling: uniform, range: [0, 2π])  
+- `PolarisationAngle` (unit: rad, sampling: uniform, range: [0, π])  
 - `MeanAnomaly` (unit: rad, sampling: uniform, range: [0, 2π])  
 - `OrbitalPhase` (unit: rad, sampling: uniform, range: [0, 2π])  
 - `TimeCoalescenceSSBFrame` (unit: s)  
+- `TimeCoalescenceSourceFrame` (unit: s)  
 - `TimeCoalescencePetersSSBFrame` (unit: s)  
 - `TimeCoalescencePetersSourceFrame` (unit: s)  
 - `TimeCoalescencePhenomTPHMSSBFrame` (unit: s)  
+- `TimeCoalescenceSEOBNRv5PHMSSBFrame` (unit: s)  
 - `EstimatedSNR` (unit: –)  
 - `TimeReferenceSSBFrame` (unit: s)  
 - `ID` (unit: –)  
-- `PopulationFlag` (unit: –)
+- `PopulationFlag` (unit: –)  
 
 ---
 
@@ -417,19 +444,20 @@ Note on sky coordinates: both Ecliptic (Mean) and Equatorial coordinates are sup
 - `RadialPhase` (unit: rad, sampling: uniform, range: [0, 2π])  
 - `AzimuthalPhase` (unit: rad, sampling: uniform, range: [0, 2π])  
 - `PolarPhase` (unit: rad, sampling: uniform, range: [0, 2π])  
-- `PolarAnglePrimarySpin` (unit: rad, sampling: uniform, range: [0, 2π])  
+- `PolarAnglePrimarySpin` (unit: rad, sampling: cos_uniform, range: [-1, 1])  
 - `AzimuthalAnglePrimarySpin` (unit: rad, sampling: uniform, range: [0, 2π])  
 - `EclipticLongitude` (unit: rad, sampling: uniform, range: [0, 2π])  
-- `EclipticLatitude` (unit: rad, sampling: cos_uniform, range: [-1, 1])  
+- `EclipticLatitude` (unit: rad, sampling: sin_uniform, range: [-1, 1])  
 - `RightAscension` (unit: rad, sampling: uniform, range: [0, 2π])  
-- `Declination` (unit: rad, sampling: cos_uniform, range: [-1, 1])  
+- `Declination` (unit: rad, sampling: sin_uniform, range: [-1, 1])  
 - `TimeCoalescenceSSBFrame` (unit: s)  
+- `TimeCoalescenceSourceFrame` (unit: s)  
 - `TimeCoalescencePetersSSBFrame` (unit: s)  
 - `TimeCoalescencePetersSourceFrame` (unit: s)  
 - `EstimatedSNR` (unit: –)  
 - `TimeReferenceSSBFrame` (unit: s)  
 - `ID` (unit: –)  
-- `PopulationFlag` (unit: –)
+- `PopulationFlag` (unit: –)  
 
 ---
 
@@ -466,23 +494,24 @@ Note on sky coordinates: both Ecliptic (Mean) and Equatorial coordinates are sup
 - `SecondarySpinCompY` (unit: –)  
 - `SecondarySpinCompZ` (unit: –)  
 - `EclipticLongitude` (unit: rad, sampling: uniform, range: [0, 2π])  
-- `EclipticLatitude` (unit: rad, sampling: cos_uniform, range: [-1, 1])  
+- `EclipticLatitude` (unit: rad, sampling: sin_uniform, range: [-1, 1])  
 - `RightAscension` (unit: rad, sampling: uniform, range: [0, 2π])  
-- `Declination` (unit: rad, sampling: cos_uniform, range: [-1, 1])  
+- `Declination` (unit: rad, sampling: sin_uniform, range: [-1, 1])  
 - `GalactocentricX` (unit: kpc)  
 - `GalactocentricY` (unit: kpc)  
 - `GalactocentricZ` (unit: kpc)  
 - `InclinationAngle` (unit: rad, sampling: cos_uniform, range: [-1, 1])  
-- `PolarisationAngle` (unit: rad, sampling: uniform, range: [0, 2π])  
+- `PolarisationAngle` (unit: rad, sampling: uniform, range: [0, π])  
 - `MeanAnomaly` (unit: rad, sampling: uniform, range: [0, 2π])  
 - `OrbitalPhase` (unit: rad, sampling: uniform, range: [0, 2π])  
 - `TimeCoalescenceSSBFrame` (unit: s)  
+- `TimeCoalescenceSourceFrame` (unit: s)  
 - `TimeCoalescencePetersSSBFrame` (unit: s)  
 - `TimeCoalescencePetersSourceFrame` (unit: s)  
 - `EstimatedSNR` (unit: –)  
 - `TimeReferenceSSBFrame` (unit: s)  
 - `ID` (unit: –)  
-- `PopulationFlag` (unit: –)
+- `PopulationFlag` (unit: –)  
 
 ---
 
@@ -513,64 +542,24 @@ Note on sky coordinates: both Ecliptic (Mean) and Equatorial coordinates are sup
 - `PrimarySpinCompY` (unit: –)  
 - `PrimarySpinCompZ` (unit: –)  
 - `EclipticLongitude` (unit: rad, sampling: uniform, range: [0, 2π])  
-- `EclipticLatitude` (unit: rad, sampling: cos_uniform, range: [-1, 1])  
+- `EclipticLatitude` (unit: rad, sampling: sin_uniform, range: [-1, 1])  
 - `RightAscension` (unit: rad, sampling: uniform, range: [0, 2π])  
-- `Declination` (unit: rad, sampling: cos_uniform, range: [-1, 1])  
+- `Declination` (unit: rad, sampling: sin_uniform, range: [-1, 1])  
 - `GalactocentricX` (unit: kpc)  
 - `GalactocentricY` (unit: kpc)  
 - `GalactocentricZ` (unit: kpc)  
 - `InclinationAngle` (unit: rad, sampling: cos_uniform, range: [-1, 1])  
-- `PolarisationAngle` (unit: rad, sampling: uniform, range: [0, 2π])  
+- `PolarisationAngle` (unit: rad, sampling: uniform, range: [0, π])  
 - `MeanAnomaly` (unit: rad, sampling: uniform, range: [0, 2π])  
 - `OrbitalPhase` (unit: rad, sampling: uniform, range: [0, 2π])  
 - `TimeCoalescenceSSBFrame` (unit: s)  
+- `TimeCoalescenceSourceFrame` (unit: s)  
 - `TimeCoalescencePetersSSBFrame` (unit: s)  
 - `TimeCoalescencePetersSourceFrame` (unit: s)  
 - `EstimatedSNR` (unit: –)  
 - `TimeReferenceSSBFrame` (unit: s)  
 - `ID` (unit: –)  
-- `PopulationFlag` (unit: –)
-
----
-
-## StellarBinaryNSNS
-
-**Required Columns**
-- `PrimaryMassSourceFrame` (unit: Msun)  
-- `SecondaryMassSourceFrame` (unit: Msun)  
-- `OrbitalFrequencySourceFrame` (unit: Hz)  
-- `LuminosityDistance` (unit: Mpc)  
-
-**Optional Columns**
-- `ChirpMassSSBFrame` (unit: Msun)  
-- `TotalMassSSBFrame` (unit: Msun)  
-- `PrimaryMassSSBFrame` (unit: Msun)  
-- `SecondaryMassSSBFrame` (unit: Msun)  
-- `MassRatio` (unit: –)  
-- `MassRatioBig` (unit: –)  
-- `GW22FrequencySourceFrame` (unit: Hz)  
-- `GW22FrequencySSBFrame` (unit: Hz)  
-- `OrbitalFrequencySSBFrame` (unit: Hz)  
-- `Redshift` (unit: –)  
-- `Eccentricity` (unit: –)  
-- `EclipticLongitude` (unit: rad, sampling: uniform, range: [0, 2π])  
-- `EclipticLatitude` (unit: rad, sampling: cos_uniform, range: [-1, 1])  
-- `RightAscension` (unit: rad, sampling: uniform, range: [0, 2π])  
-- `Declination` (unit: rad, sampling: cos_uniform, range: [-1, 1])  
-- `GalactocentricX` (unit: kpc)  
-- `GalactocentricY` (unit: kpc)  
-- `GalactocentricZ` (unit: kpc)  
-- `InclinationAngle` (unit: rad, sampling: cos_uniform, range: [-1, 1])  
-- `PolarisationAngle` (unit: rad, sampling: uniform, range: [0, 2π])  
-- `MeanAnomaly` (unit: rad, sampling: uniform, range: [0, 2π])  
-- `OrbitalPhase` (unit: rad, sampling: uniform, range: [0, 2π])  
-- `TimeCoalescenceSSBFrame` (unit: s)  
-- `TimeCoalescencePetersSSBFrame` (unit: s)  
-- `TimeCoalescencePetersSourceFrame` (unit: s)  
-- `EstimatedSNR` (unit: –)  
-- `TimeReferenceSSBFrame` (unit: s)  
-- `ID` (unit: –)  
-- `PopulationFlag` (unit: –)
+- `PopulationFlag` (unit: –)  
 
 ---
 
@@ -595,23 +584,66 @@ Note on sky coordinates: both Ecliptic (Mean) and Equatorial coordinates are sup
 - `Redshift` (unit: –)  
 - `Eccentricity` (unit: –)  
 - `EclipticLongitude` (unit: rad, sampling: uniform, range: [0, 2π])  
-- `EclipticLatitude` (unit: rad, sampling: cos_uniform, range: [-1, 1])  
+- `EclipticLatitude` (unit: rad, sampling: sin_uniform, range: [-1, 1])  
 - `RightAscension` (unit: rad, sampling: uniform, range: [0, 2π])  
-- `Declination` (unit: rad, sampling: cos_uniform, range: [-1, 1])  
+- `Declination` (unit: rad, sampling: sin_uniform, range: [-1, 1])  
 - `GalactocentricX` (unit: kpc)  
 - `GalactocentricY` (unit: kpc)  
 - `GalactocentricZ` (unit: kpc)  
 - `InclinationAngle` (unit: rad, sampling: cos_uniform, range: [-1, 1])  
-- `PolarisationAngle` (unit: rad, sampling: uniform, range: [0, 2π])  
+- `PolarisationAngle` (unit: rad, sampling: uniform, range: [0, π])  
 - `MeanAnomaly` (unit: rad, sampling: uniform, range: [0, 2π])  
 - `OrbitalPhase` (unit: rad, sampling: uniform, range: [0, 2π])  
 - `TimeCoalescenceSSBFrame` (unit: s)  
+- `TimeCoalescenceSourceFrame` (unit: s)  
 - `TimeCoalescencePetersSSBFrame` (unit: s)  
 - `TimeCoalescencePetersSourceFrame` (unit: s)  
 - `EstimatedSNR` (unit: –)  
 - `TimeReferenceSSBFrame` (unit: s)  
 - `ID` (unit: –)  
-- `PopulationFlag` (unit: –)
+- `PopulationFlag` (unit: –)  
+
+---
+
+## StellarBinaryNSNS
+
+**Required Columns**
+- `PrimaryMassSourceFrame` (unit: Msun)  
+- `SecondaryMassSourceFrame` (unit: Msun)  
+- `OrbitalFrequencySourceFrame` (unit: Hz)  
+- `LuminosityDistance` (unit: Mpc)  
+
+**Optional Columns**
+- `ChirpMassSSBFrame` (unit: Msun)  
+- `TotalMassSSBFrame` (unit: Msun)  
+- `PrimaryMassSSBFrame` (unit: Msun)  
+- `SecondaryMassSSBFrame` (unit: Msun)  
+- `MassRatio` (unit: –)  
+- `MassRatioBig` (unit: –)  
+- `GW22FrequencySourceFrame` (unit: Hz)  
+- `GW22FrequencySSBFrame` (unit: Hz)  
+- `OrbitalFrequencySSBFrame` (unit: Hz)  
+- `Redshift` (unit: –)  
+- `Eccentricity` (unit: –)  
+- `EclipticLongitude` (unit: rad, sampling: uniform, range: [0, 2π])  
+- `EclipticLatitude` (unit: rad, sampling: sin_uniform, range: [-1, 1])  
+- `RightAscension` (unit: rad, sampling: uniform, range: [0, 2π])  
+- `Declination` (unit: rad, sampling: sin_uniform, range: [-1, 1])  
+- `GalactocentricX` (unit: kpc)  
+- `GalactocentricY` (unit: kpc)  
+- `GalactocentricZ` (unit: kpc)  
+- `InclinationAngle` (unit: rad, sampling: cos_uniform, range: [-1, 1])  
+- `PolarisationAngle` (unit: rad, sampling: uniform, range: [0, π])  
+- `MeanAnomaly` (unit: rad, sampling: uniform, range: [0, 2π])  
+- `OrbitalPhase` (unit: rad, sampling: uniform, range: [0, 2π])  
+- `TimeCoalescenceSSBFrame` (unit: s)  
+- `TimeCoalescenceSourceFrame` (unit: s)  
+- `TimeCoalescencePetersSSBFrame` (unit: s)  
+- `TimeCoalescencePetersSourceFrame` (unit: s)  
+- `EstimatedSNR` (unit: –)  
+- `TimeReferenceSSBFrame` (unit: s)  
+- `ID` (unit: –)  
+- `PopulationFlag` (unit: –)  
 
 ---
 
@@ -627,6 +659,7 @@ Note on sky coordinates: both Ecliptic (Mean) and Equatorial coordinates are sup
 - `TotalMassSSBFrame` (unit: Msun)  
 - `MassRatio` (unit: –)  
 - `MassRatioBig` (unit: –)  
+- `GW22FrequencySSBFrame` (unit: Hz)  
 - `OrbitalFrequencySourceFrame` (unit: Hz)  
 - `OrbitalFrequencyDerivativeSourceFrame` (unit: Hz²)  
 - `OrbitalFrequencySSBFrame` (unit: Hz)  
@@ -639,21 +672,21 @@ Note on sky coordinates: both Ecliptic (Mean) and Equatorial coordinates are sup
 - `Redshift` (unit: –)  
 - `Eccentricity` (unit: –)  
 - `EclipticLongitude` (unit: rad, sampling: uniform, range: [0, 2π])  
-- `EclipticLatitude` (unit: rad, sampling: cos_uniform, range: [-1, 1])  
+- `EclipticLatitude` (unit: rad, sampling: sin_uniform, range: [-1, 1])  
 - `RightAscension` (unit: rad, sampling: uniform, range: [0, 2π])  
-- `Declination` (unit: rad, sampling: cos_uniform, range: [-1, 1])  
+- `Declination` (unit: rad, sampling: sin_uniform, range: [-1, 1])  
 - `GalactocentricX` (unit: kpc)  
 - `GalactocentricY` (unit: kpc)  
 - `GalactocentricZ` (unit: kpc)  
 - `InclinationAngle` (unit: rad, sampling: cos_uniform, range: [-1, 1])  
-- `PolarisationAngle` (unit: rad, sampling: uniform, range: [0, 2π])  
+- `PolarisationAngle` (unit: rad, sampling: uniform, range: [0, π])  
 - `MeanAnomaly` (unit: rad, sampling: uniform, range: [0, 2π])  
 - `OrbitalPhase` (unit: rad, sampling: uniform, range: [0, 2π])  
 - `TimeCoalescenceSSBFrame` (unit: s)  
+- `TimeCoalescenceSourceFrame` (unit: s)  
 - `TimeCoalescencePetersSSBFrame` (unit: s)  
 - `TimeCoalescencePetersSourceFrame` (unit: s)  
 - `EstimatedSNR` (unit: –)  
 - `TimeReferenceSSBFrame` (unit: s)  
 - `ID` (unit: –)  
 - `PopulationFlag` (unit: –)
-

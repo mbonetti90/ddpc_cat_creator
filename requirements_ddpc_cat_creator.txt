@@ -17,3 +17,5 @@ pydantic==2.13.4
 jupyterlab==4.4.9
 ipykernel==7.0.0
 ipython==9.6.0
+# Testing
+pytest

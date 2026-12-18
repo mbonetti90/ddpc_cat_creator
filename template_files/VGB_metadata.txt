@@ -1,8 +1,9 @@
+CommonDatasetName: template
 Version: 0.0
-Owners: Thomas Kupfer, Valeriya Korol
-Contributors: Stas Babak, Antoine Petiteau
-Emails: thomas.kupfer@uni-hamburg.de, korol@mpa-garching.mpg.de
-References: https://doi.org/10.48550/arXiv.2302.12719, https://doi.org/10.1093/mnras/sty1545, https://doi.org/10.1007/s41114-022-00041-y
+Owners: Thomas Kupfer; Valeriya Korol
+Contributors: Stas Babak; Antoine Petiteau
+Emails: thomas.kupfer@uni-hamburg.de; korol@mpa-garching.mpg.de
+References: https://doi.org/10.48550/arXiv.2302.12719; https://doi.org/10.1093/mnras/sty1545; https://doi.org/10.1007/s41114-022-00041-y
 Website: https://gitlab.in2p3.fr/LISA/lisa-verification-binaries
 Description: "
 LISA Verification Binaries

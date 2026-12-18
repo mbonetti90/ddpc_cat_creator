@@ -358,3 +358,82 @@ COLUMNS = {
     },
 } 
 
+
+
+# ---------------------------------------------------------------------------------------------------
+# Allowed values of every column (in the units above), used to validate the input and the output.
+# (low, high, low_open, high_open): low_open/high_open = True excludes the bound itself.
+# Angles outside their range are rejected (they are not wrapped).
+# ---------------------------------------------------------------------------------------------------
+_POSITIVE = (0.0, np.inf, True, True)        # > 0
+_NON_NEGATIVE = (0.0, np.inf, False, True)   # >= 0
+_ANY = (-np.inf, np.inf, True, True)
+_UNIT_INTERVAL = (0.0, 1.0, False, False)    # [0, 1]
+_SIGNED_UNIT = (-1.0, 1.0, False, False)     # [-1, 1]
+_POLAR = (0.0, np.pi, False, False)          # [0, pi]
+_FULL_ANGLE = (0.0, 2 * np.pi, False, False) # [0, 2 pi]
+_LATITUDE = (-np.pi / 2, np.pi / 2, False, False)
+
+BOUNDS = {
+    # masses and mass ratios (MassRatio = m2/m1 and MassRatioBig = m1/m2 are made <= 1 and >= 1 in the output)
+    **{f"{body}Mass{frame}Frame": _POSITIVE for body in ("Primary", "Secondary") for frame in ("Source", "SSB")},
+    "ChirpMassSSBFrame": _POSITIVE,
+    "TotalMassSSBFrame": _POSITIVE,
+    "MassRatio": _POSITIVE,
+    "MassRatioBig": _POSITIVE,
+    # spins: magnitude in [0, 1], components in [-1, 1] (and |S| <= 1)
+    "PrimarySpinParameter": _UNIT_INTERVAL,
+    "SecondarySpinParameter": _UNIT_INTERVAL,
+    **{f"{body}SpinComp{x}": _SIGNED_UNIT for body in ("Primary", "Secondary") for x in "XYZ"},
+    "PolarAnglePrimarySpin": _POLAR,
+    "PolarAngleSecondarySpin": _POLAR,
+    "AzimuthalAnglePrimarySpin": _FULL_ANGLE,
+    "AzimuthalAngleSecondarySpin": _FULL_ANGLE,
+    # orbit
+    "Eccentricity": (0.0, 1.0, False, True),  # [0, 1)
+    "SemiLatusRectum": _POSITIVE,
+    **{f"{kind}Frequency{frame}Frame": _POSITIVE for kind in ("Orbital", "GW22") for frame in ("Source", "SSB")},
+    **{f"{kind}FrequencyDerivative{frame}Frame": _ANY for kind in ("Orbital", "GW22") for frame in ("Source", "SSB")},
+    # distance
+    "Redshift": _NON_NEGATIVE,
+    "LuminosityDistance": _POSITIVE,
+    "GalactocentricX": _ANY,
+    "GalactocentricY": _ANY,
+    "GalactocentricZ": _ANY,
+    # angles
+    "RightAscension": _FULL_ANGLE,
+    "EclipticLongitude": _FULL_ANGLE,
+    "Declination": _LATITUDE,
+    "EclipticLatitude": _LATITUDE,
+    "InclinationAngle": _POLAR,
+    "PolarisationAngle": _POLAR,
+    "MeanAnomaly": _FULL_ANGLE,
+    "OrbitalPhase": _FULL_ANGLE,
+    "PhaseReferenceSourceFrame": _FULL_ANGLE,
+    "RadialPhase": _FULL_ANGLE,
+    "AzimuthalPhase": _FULL_ANGLE,
+    "PolarPhase": _FULL_ANGLE,
+    # signal and times
+    "Amplitude": _POSITIVE,
+    "EstimatedSNR": _NON_NEGATIVE,
+    "TimeCoalescencePetersSSBFrame": _POSITIVE,
+    "TimeCoalescencePetersSourceFrame": _POSITIVE,
+    "TimeCoalescenceSSBFrame": _ANY,
+    "TimeCoalescenceSourceFrame": _ANY,
+    "TimeCoalescencePhenomTPHMSSBFrame": _ANY,
+    "TimeCoalescenceSEOBNRv5PHMSSBFrame": _ANY,
+    "TimeReferenceSSBFrame": _ANY,
+}
+
+# columns that may contain text (all the others must be numeric); IDs must be unique
+TEXT_COLUMNS = {"ID", "PopulationFlag"}
+
+# Redundant input columns must agree (e.g. OrbitalFrequencySSBFrame*(1+z) and OrbitalFrequencySourceFrame,
+# GW22 = 2 x orbital frequency for circular orbits, ChirpMassSSBFrame and the masses, ...):
+CONSISTENCY_RTOL = 1e-5        # relative tolerance
+SPIN_ATOL = 1e-5               # absolute tolerance on spin magnitudes and components
+ANGLE_ATOL = 1e-5              # rad: sky positions given in two systems, phases of circular orbits
+# Redshift and LuminosityDistance given together are compared with the Planck15 cosmology; the tolerance is
+# loose so that catalogues built with a slightly different cosmology are accepted:
+COSMOLOGY_RTOL = 5e-2          # on the luminosity distance
+COSMOLOGY_ATOL_Z = 1e-3        # absolute, for (almost) local sources such as galactic binaries with z = 0

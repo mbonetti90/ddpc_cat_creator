@@ -217,11 +217,15 @@ def _standardize_data_units(
 
             expected_unit = P[column_type][column]["unit"]
 
-            if not isinstance(data[column], u.Quantity) and not isinstance(data[column][0], str):
+            is_text = getattr(data[column], "dtype", np.asarray(data[column]).dtype).kind in ("U", "S", "O")
+            if is_text and column not in d.TEXT_COLUMNS:
+                raise ValueError(f"Column '{column}' contains text, but it must contain numbers "
+                                 f"(unit '{P[column_type][column]['unit']}'). Check the input file.")
+            if not isinstance(data[column], u.Quantity) and not is_text:
                 raise ValueError(f"Column '{column}' must be a Quantity with units or a string.")
 
             actual_unit = data[column].unit    
-            if actual_unit is None and isinstance(data[column][0], str):
+            if actual_unit is None and is_text:
                 actual_unit = u.Unit("")  # dimensionless for string columns
             if actual_unit != expected_unit:
                 if VERBOSE:
@@ -246,26 +250,490 @@ def _standardize_data_units(
 
 
 ########################################################################################################
-# Helper function for the eccentricity check to keep the code clean
+# Validation and completion of the catalogue
+#
+# validate_and_complete_data runs in stages:
+#   1. metadata checks
+#   2. input checks: numeric columns with units, finite values, allowed ranges (define.BOUNDS), unique IDs
+#   3. required columns (or the inputs they can be derived from)
+#   4. redundant inputs must agree (frames, GW22 = 2 x orbital frequency for circular orbits, masses, ...)
+#   5. completion: frequencies, masses, sky position, spins, sampled angles, phases, times, mass ratios
+#   6. output checks: required columns, units, allowed ranges
+########################################################################################################
+def _schema(source_type: str) -> dict:
+    return {**d.COLUMNS[source_type]["REQUIRED_COLUMNS"], **d.COLUMNS[source_type]["OPTIONAL_COLUMNS"]}
+
+
 def _eccentricity_is_zero_or_absent(data):
     """Checks if 'Eccentricity' is absent or all its values are 0."""
     if "Eccentricity" not in data.colnames:
         return True
-    # Assumes data["Eccentricity"] is a pandas Series or numpy array
-    return (data["Eccentricity"] == 0).all()
+    return bool(np.all(np.asarray(data["Eccentricity"]) == 0))
+
+
+def _values(data: QTable, col: str, source_type: str) -> np.ndarray:
+    """Values of a column as floats in its define.py unit."""
+    return np.asarray(data[col].to_value(u.Unit(_schema(source_type)[col]["unit"])), dtype=float)
+
+
+def _interval(bounds) -> str:
+    lo, hi, lo_open, hi_open = bounds
+    fmt = lambda x: "inf" if np.isinf(x) else f"{x:.6g}"
+    return f"{'(' if lo_open else '['}{fmt(lo)}, {fmt(hi)}{')' if hi_open else ']'}"
+
+
+def _check_bounds(col: str, values: np.ndarray, unit, what: str = "Column") -> np.ndarray:
+    """Raise if values are outside define.BOUNDS[col]; values within rounding of a closed bound are clipped."""
+    lo, hi, lo_open, hi_open = d.BOUNDS[col]
+    tol = 1e-12 * max([1.0] + [abs(x) for x in (lo, hi) if np.isfinite(x)])
+    below = values <= lo if lo_open else values < lo - tol
+    above = values >= hi if hi_open else values > hi + tol
+    bad = below | above
+    if bad.any():
+        rows = np.flatnonzero(bad)
+        raise ValueError(
+            f"{what} '{col}' has {bad.sum()} values outside the allowed range {_interval(d.BOUNDS[col])} {unit} "
+            f"(e.g. row {rows[0]}: {values[rows[0]]:.10g})."
+            + (" Angles are not wrapped: convert them to this range." if str(unit) == "rad" else "")
+        )
+    lo_c = -np.inf if lo_open else lo
+    hi_c = np.inf if hi_open else hi
+    return np.clip(values, lo_c, hi_c)
+
+
+def _check_input_values(data: QTable, source_type: str) -> None:
+    """Columns defined for the source type, numeric with compatible units, finite, in range; unique IDs."""
+    spec = _schema(source_type)
+    if len(data) == 0:
+        raise ValueError("The input data has no rows.")
+    unknown = [c for c in data.colnames if c not in spec]
+    if unknown:
+        raise ValueError(f"Columns not defined for {source_type} in define.py: {unknown}")
+
+    for col in data.colnames:
+        values = data[col]
+        dtype = getattr(values, "dtype", np.asarray(values).dtype)
+        expected = u.Unit(spec[col]["unit"])
+        if dtype.kind in ("U", "S", "O"):
+            if col not in d.TEXT_COLUMNS:
+                raise ValueError(f"Column '{col}' contains text, but it must contain numbers (unit '{expected}').")
+            continue
+        if not isinstance(values, u.Quantity):
+            if expected != u.dimensionless_unscaled:
+                raise ValueError(f"Column '{col}' has no unit, expected '{expected}'.")
+            values = u.Quantity(np.asarray(values), u.dimensionless_unscaled, dtype=np.asarray(values).dtype)
+            data[col] = values
+        try:
+            v = values.to_value(expected)
+        except u.UnitConversionError:
+            raise ValueError(f"Column '{col}' has unit '{values.unit}', which cannot be converted to '{expected}'.")
+        if str(values.unit) != str(expected):
+            data[col] = values.to(expected)
+        bad = ~np.isfinite(v)
+        if bad.any():
+            raise ValueError(f"Column '{col}' has {bad.sum()} missing or non-finite values "
+                             f"(rows {np.flatnonzero(bad)[:5].tolist()}{'...' if bad.sum() > 5 else ''}).")
+        if col in d.TEXT_COLUMNS:
+            continue
+        clipped = _check_bounds(col, np.asarray(v, dtype=float), expected)
+        if np.any(clipped != v):
+            data[col] = clipped * expected
+
+    if "ID" in data.colnames:
+        ids = np.asarray(data["ID"])
+        uniq, counts = np.unique(ids, return_counts=True)
+        if np.any(counts > 1):
+            raise ValueError(f"Column 'ID' must identify each binary: {np.sum(counts > 1)} repeated values "
+                             f"(e.g. {uniq[counts > 1][:5].tolist()}).")
+
+    # spin components: all three, or only Z (aligned spins); |S| <= 1
+    for body in ("Primary", "Secondary"):
+        comps = [f"{body}SpinComp{x}" for x in "XYZ"]
+        present = [c in data.colnames for c in comps]
+        if (present[0] or present[1]) and not all(present):
+            raise ValueError(f"Spin components of the {body.lower()}: give {comps} or only {comps[2]} "
+                             f"(aligned spins), got {[c for c, p in zip(comps, present) if p]}.")
+        if all(present):
+            mag = np.sqrt(sum(_values(data, c, source_type) ** 2 for c in comps))
+            if np.any(mag > 1 + d.SPIN_ATOL):
+                i = int(np.argmax(mag))
+                raise ValueError(f"Spin of the {body.lower()} has magnitude > 1 (row {i}: |S| = {mag[i]:.10g}).")
+
+
+def _agree(label_a, a, label_b, b, rows, what, rtol=None, atol=0.0):
+    """Raise if a and b differ (relative tolerance rtol, absolute atol) on the selected rows."""
+    rtol = d.CONSISTENCY_RTOL if rtol is None else rtol
+    rows = np.asarray(rows, dtype=bool)
+    if not rows.any():
+        return
+    diff = np.abs(a - b) > rtol * np.maximum(np.abs(a), np.abs(b)) + atol
+    diff &= rows
+    if diff.any():
+        i = int(np.flatnonzero(diff)[0])
+        raise ValueError(
+            f"Inconsistent input ({what}): {label_a} and {label_b} disagree in {diff.sum()} rows "
+            f"(e.g. row {i}: {a[i]:.10g} vs {b[i]:.10g}; tolerance rtol={rtol:g}, atol={atol:g}). "
+            "Give only one of them, or make them consistent."
+        )
+
+
+def _angle_difference(a, b):
+    """Absolute difference of two angles modulo 2 pi, in [0, pi]."""
+    diff = np.mod(a - b, 2 * np.pi)
+    return np.minimum(diff, 2 * np.pi - diff)
+
+
+def _sky_separation(lon1, lat1, lon2, lat2):
+    """Angular separation (haversine), all in rad."""
+    h = np.sin((lat2 - lat1) / 2) ** 2 + np.cos(lat1) * np.cos(lat2) * np.sin((lon2 - lon1) / 2) ** 2
+    return 2 * np.arcsin(np.sqrt(np.clip(h, 0, 1)))
+
+
+def _check_sky_agree(label_a, lon_a, lat_a, label_b, lon_b, lat_b, note=""):
+    sep = _sky_separation(lon_a, lat_a, lon_b, lat_b)
+    bad = sep > d.ANGLE_ATOL
+    if bad.any():
+        i = int(np.flatnonzero(bad)[0])
+        raise ValueError(
+            f"Inconsistent input (sky position): {label_a} and {label_b} differ by up to {sep.max():.3g} rad "
+            f"in {bad.sum()} rows (e.g. row {i}; tolerance {d.ANGLE_ATOL:g} rad). {note}"
+            "Give only one of them, or make them consistent."
+        )
+
+
+def _z_from_dL(dL_Mpc: np.ndarray) -> np.ndarray:
+    """Redshift from the luminosity distance (Planck15), with a clear error outside the tabulated range."""
+    lo, hi = dL_grid[0], dL_grid[-1]
+    bad = (dL_Mpc < lo) | (dL_Mpc > hi)
+    if np.any(bad):
+        raise ValueError(f"LuminosityDistance outside the range supported for the redshift conversion "
+                         f"[{lo:.3g}, {hi:.3g}] Mpc (e.g. {dL_Mpc[bad][0]:.6g} Mpc).")
+    return dL_to_z_interp(dL_Mpc)
+
+
+def _sample_column(spec_col: dict, n: int, rng) -> u.Quantity:
+    """Draw n values according to the 'sampling' entry of a define.py column."""
+    col_range = spec_col["range"]
+    samples = (rng if rng is not None else np.random).uniform(col_range[0], col_range[1], size=n)
+    sampling = spec_col["sampling"]
+    if sampling == "uniform":
+        values = samples
+    elif sampling == "cos_uniform":  # polar angles in [0, pi]
+        values = np.arccos(samples)
+    elif sampling == "sin_uniform":  # latitudes in [-pi/2, pi/2]
+        values = np.arcsin(samples)
+    else:
+        raise ValueError(f"Unknown sampling option '{sampling}' in define.py.")
+    return values * u.Unit(spec_col["unit"])
+
+
+def _masses_derivable(cols) -> bool:
+    """Component masses given, or derivable from a total/chirp mass and a mass ratio."""
+    has_q = "MassRatio" in cols or "MassRatioBig" in cols
+    has_m = "ChirpMassSSBFrame" in cols or "TotalMassSSBFrame" in cols
+    both = all(f"{b}MassSourceFrame" in cols or f"{b}MassSSBFrame" in cols for b in ("Primary", "Secondary"))
+    return both or (has_q and has_m)
+
+
+def _spin_bodies(source_type: str) -> list:
+    return [b for b in ("Primary", "Secondary") if f"{b}SpinParameter" in _schema(source_type)]
+
+
+def _check_required(data: QTable, source_type: str) -> None:
+    """Raise if a required column is missing and cannot be derived from the given ones."""
+    cols = set(data.colnames)
+    circular = _eccentricity_is_zero_or_absent(data)
+    galacto = all(f"Galactocentric{x}" in cols for x in "XYZ")
+    has_redshift = "Redshift" in cols or "LuminosityDistance" in cols or galacto or source_type == "StellarBinaryWDWD"
+    missing = []
+    for col in d.COLUMNS[source_type]["REQUIRED_COLUMNS"]:
+        if col in cols:
+            continue
+        derivable = False
+        if col == "LuminosityDistance":
+            derivable = "Redshift" in cols or galacto
+        elif col == "OrbitalFrequencySourceFrame":
+            derivable = (has_redshift and "OrbitalFrequencySSBFrame" in cols) or (circular and (
+                "GW22FrequencySourceFrame" in cols or (has_redshift and "GW22FrequencySSBFrame" in cols)))
+        elif col == "GW22FrequencySourceFrame":
+            derivable = (has_redshift and "GW22FrequencySSBFrame" in cols) or (circular and (
+                "OrbitalFrequencySourceFrame" in cols or (has_redshift and "OrbitalFrequencySSBFrame" in cols)))
+        elif col in ("PrimaryMassSourceFrame", "SecondaryMassSourceFrame"):
+            derivable = col.replace("Source", "SSB") in cols or _masses_derivable(cols)
+        elif col.endswith("SpinParameter"):
+            derivable = f"{col[:-len('SpinParameter')]}SpinCompZ" in cols
+        elif col == "GW22FrequencyDerivativeSourceFrame":
+            derivable = _masses_derivable(cols) or (circular and (
+                "OrbitalFrequencyDerivativeSourceFrame" in cols
+                or (has_redshift and "OrbitalFrequencyDerivativeSSBFrame" in cols)))
+        if derivable:
+            warnings.warn(f"{col} will be derived from the other columns.")
+        else:
+            missing.append(col)
+    if missing:
+        raise ValueError(f"Missing required columns (they cannot be derived from the input): {missing}")
+
+
+def _check_redundant_inputs(data: QTable, given: set, source_type: str, circ: np.ndarray) -> None:
+    """Redundant input columns must agree. Called once the redshift is known."""
+    v = lambda c: _values(data, c, source_type)
+    zp1 = 1 + v("Redshift") if "Redshift" in data.colnames else None
+    all_rows = np.ones(len(data), dtype=bool)
+    z_note = "" if "Redshift" in given else " (Redshift from LuminosityDistance with Planck15)"
+
+    def check_group(what, entries):
+        entries = [e for e in entries if e is not None]
+        for i in range(len(entries)):
+            for j in range(i + 1, len(entries)):
+                (la, a, ra), (lb, b, rb) = entries[i], entries[j]
+                _agree(la, a, lb, b, ra & rb, what)
+
+    def entry(col, label, fn, rows=all_rows, needs_z=False):
+        if col not in given or (needs_z and zp1 is None):
+            return None
+        return (label + (z_note if needs_z else ""), fn(v(col)), rows)
+
+    # orbital / GW22 frequencies (GW22 = 2 x orbital only for circular orbits)
+    check_group("orbital frequency in the source frame", [
+        entry("OrbitalFrequencySourceFrame", "OrbitalFrequencySourceFrame", lambda x: x),
+        entry("OrbitalFrequencySSBFrame", "OrbitalFrequencySSBFrame*(1+Redshift)", lambda x: x * zp1, needs_z=True),
+        entry("GW22FrequencySourceFrame", "GW22FrequencySourceFrame/2 (circular)", lambda x: x / 2, rows=circ),
+        entry("GW22FrequencySSBFrame", "GW22FrequencySSBFrame*(1+Redshift)/2 (circular)", lambda x: x * zp1 / 2,
+              rows=circ, needs_z=True),
+    ])
+    # eccentric orbits: GW22 frames among themselves
+    check_group("GW22 frequency in the source frame", [
+        entry("GW22FrequencySourceFrame", "GW22FrequencySourceFrame", lambda x: x),
+        entry("GW22FrequencySSBFrame", "GW22FrequencySSBFrame*(1+Redshift)", lambda x: x * zp1, needs_z=True),
+    ])
+    check_group("orbital frequency derivative in the source frame", [
+        entry("OrbitalFrequencyDerivativeSourceFrame", "OrbitalFrequencyDerivativeSourceFrame", lambda x: x),
+        entry("OrbitalFrequencyDerivativeSSBFrame", "OrbitalFrequencyDerivativeSSBFrame*(1+Redshift)^2",
+              lambda x: x * zp1 ** 2, needs_z=True),
+        entry("GW22FrequencyDerivativeSourceFrame", "GW22FrequencyDerivativeSourceFrame/2 (circular)",
+              lambda x: x / 2, rows=circ),
+    ])
+    for body in ("Primary", "Secondary"):
+        check_group(f"{body.lower()} mass in the source frame", [
+            entry(f"{body}MassSourceFrame", f"{body}MassSourceFrame", lambda x: x),
+            entry(f"{body}MassSSBFrame", f"{body}MassSSBFrame/(1+Redshift)", lambda x: x / zp1, needs_z=True),
+        ])
+    for kind in ("", "Peters"):
+        check_group(f"time to coalescence{' (Peters)' if kind else ''} in the source frame", [
+            entry(f"TimeCoalescence{kind}SourceFrame", f"TimeCoalescence{kind}SourceFrame", lambda x: x),
+            entry(f"TimeCoalescence{kind}SSBFrame", f"TimeCoalescence{kind}SSBFrame/(1+Redshift)",
+                  lambda x: x / zp1, needs_z=True),
+        ])
+    if "MassRatio" in given and "MassRatioBig" in given:
+        _agree("MassRatio", v("MassRatio"), "1/MassRatioBig", 1 / v("MassRatioBig"), all_rows, "mass ratio")
+
+
+def _check_mass_combinations(data: QTable, given: set, source_type: str) -> None:
+    """Given chirp/total mass and mass ratios must agree with the component masses (before any swap)."""
+    if not all(f"{b}MassSourceFrame" in data.colnames for b in ("Primary", "Secondary")):
+        return
+    v = lambda c: _values(data, c, source_type)
+    m1, m2 = v("PrimaryMassSourceFrame"), v("SecondaryMassSourceFrame")
+    zp1 = 1 + v("Redshift") if "Redshift" in data.colnames else np.ones(len(data))
+    rows = np.ones(len(data), dtype=bool)
+    expected = {
+        "ChirpMassSSBFrame": ((m1 * m2) ** 0.6 / (m1 + m2) ** 0.2 * zp1, "chirp mass from the masses and Redshift"),
+        "TotalMassSSBFrame": ((m1 + m2) * zp1, "total mass from the masses and Redshift"),
+        "MassRatio": (m2 / m1, "SecondaryMass/PrimaryMass"),
+        "MassRatioBig": (m1 / m2, "PrimaryMass/SecondaryMass"),
+    }
+    for col, (value, label) in expected.items():
+        if col in given:
+            _agree(col, v(col), label, value, rows, col)
+
+
+def _masses_from_combinations(data: QTable, source_type: str) -> None:
+    """Component masses from (ChirpMassSSBFrame or TotalMassSSBFrame) and a mass ratio, if missing."""
+    cols = data.colnames
+    if any(f"{b}MassSourceFrame" in cols or f"{b}MassSSBFrame" in cols for b in ("Primary", "Secondary")):
+        return
+    if not _masses_derivable(cols) or "Redshift" not in cols:
+        return
+    v = lambda c: _values(data, c, source_type)
+    q = v("MassRatio") if "MassRatio" in cols else 1 / v("MassRatioBig")
+    if "TotalMassSSBFrame" in cols:
+        m_tot = v("TotalMassSSBFrame")
+    else:
+        m_tot = v("ChirpMassSSBFrame") / (q / (1 + q) ** 2) ** 0.6
+    zp1 = 1 + v("Redshift")
+    warnings.warn("Component masses derived from the total/chirp mass and the mass ratio.")
+    data["PrimaryMassSourceFrame"] = m_tot / (1 + q) / zp1 * u.Msun
+    data["SecondaryMassSourceFrame"] = q * m_tot / (1 + q) / zp1 * u.Msun
+
+
+def _complete_spins(data: QTable, given: set, source_type: str, rng) -> None:
+    """
+    Spins can be given as magnitude (+ polar/azimuthal angles), as the three components, or as the Z
+    component only (aligned spins). The output has magnitude, angles and (where defined) components.
+    - components given: magnitude = |S|, polar angle = arccos(Sz/|S|), azimuthal angle = atan2(Sy, Sx)
+      (sampled as in define.py where Sx = Sy = 0);
+    - only Z given: aligned spins, magnitude = |Sz|, polar angle 0 (Sz >= 0) or pi (Sz < 0);
+    - magnitude given: polar angle given, else aligned (0) or sampled as in define.py; azimuthal angle given
+      or sampled.
+    Every given quantity must agree with the others (SPIN_ATOL on the components).
+    """
+    spec = _schema(source_type)
+    n = len(data)
+    v = lambda c: _values(data, c, source_type)
+    for body in _spin_bodies(source_type):
+        chi_c, th_c, ph_c = f"{body}SpinParameter", f"PolarAngle{body}Spin", f"AzimuthalAngle{body}Spin"
+        comp_c = [f"{body}SpinComp{x}" for x in "XYZ"]
+        g = lambda c: c in given
+        with_components = all(c in spec for c in comp_c)
+
+        if all(g(c) for c in comp_c):
+            sx, sy, sz = (v(c) for c in comp_c)
+            mag = np.sqrt(sx ** 2 + sy ** 2 + sz ** 2)
+            chi = v(chi_c) if g(chi_c) else mag
+            th = v(th_c) if g(th_c) else np.where(mag > 0, np.arccos(np.clip(sz / np.where(mag > 0, mag, 1), -1, 1)), 0.0)
+            if g(ph_c):
+                ph = v(ph_c)
+            else:
+                ph = np.mod(np.arctan2(sy, sx), 2 * np.pi)
+                undefined = (sx == 0) & (sy == 0)  # aligned spins: azimuthal angle not defined by the components
+                if undefined.any() and "sampling" in spec.get(ph_c, {}):
+                    ph = np.where(undefined, _sample_column(spec[ph_c], n, rng).to_value(u.rad), ph)
+                else:
+                    ph = np.where(undefined, 0.0, ph)
+            given_vals = {"x": sx, "y": sy, "z": sz}
+        elif g(chi_c) or g(comp_c[2]):
+            sz = v(comp_c[2]) if g(comp_c[2]) else None
+            chi = v(chi_c) if g(chi_c) else np.abs(sz)
+            if g(th_c):
+                th = v(th_c)
+            elif sz is not None:
+                th = np.where(sz < 0, np.pi, 0.0)  # aligned / anti-aligned
+            elif "sampling" in spec.get(th_c, {}):
+                th = _sample_column(spec[th_c], n, rng).to_value(u.rad)
+            else:
+                th = np.zeros(n)  # aligned spins
+            if g(ph_c):
+                ph = v(ph_c)
+            elif "sampling" in spec.get(ph_c, {}):
+                ph = _sample_column(spec[ph_c], n, rng).to_value(u.rad)
+            else:
+                ph = np.zeros(n)
+            given_vals = {"z": sz} if sz is not None else {}
+        else:
+            continue  # no spin information (the required check has already run)
+
+        # consistency of every given representation
+        rows = np.ones(n, dtype=bool)
+        if "x" not in given_vals and "z" in given_vals and not g(chi_c) and g(th_c):
+            # only Sz and the polar angle: the spin must be (anti-)aligned for Sz alone to describe it
+            bad = np.abs(np.sin(th)) > d.SPIN_ATOL
+            if bad.any():
+                raise ValueError(
+                    f"Only {comp_c[2]} and {th_c} are given for the {body.lower()} spin: {comp_c[2]} alone "
+                    f"describes aligned spins ({th_c} 0 or pi), but {th_c} is {th[bad][0]:.6g} rad in {bad.sum()} "
+                    f"rows. Give {chi_c} (or all the components) for tilted spins."
+                )
+        if "x" in given_vals:
+            _agree(chi_c, chi, f"|{body}SpinComp|", np.sqrt(sum(x ** 2 for x in given_vals.values())), rows,
+                   f"{body.lower()} spin magnitude", rtol=0, atol=d.SPIN_ATOL)
+        from_angles = {"x": chi * np.sin(th) * np.cos(ph), "y": chi * np.sin(th) * np.sin(ph), "z": chi * np.cos(th)}
+        for axis, value in given_vals.items():
+            label = f"{chi_c}, {th_c}" + (f", {ph_c}" if axis != "z" else "")
+            _agree(f"{body}SpinComp{axis.upper()}", value, f"the value from {label}", from_angles[axis], rows,
+                   f"{body.lower()} spin", rtol=0, atol=d.SPIN_ATOL)
+
+        if not g(chi_c):
+            data[chi_c] = np.clip(chi, 0, 1) * u.dimensionless_unscaled
+        if not g(th_c):
+            data[th_c] = th * u.rad
+        if ph_c in spec and not g(ph_c):
+            data[ph_c] = ph * u.rad
+        if with_components:
+            for axis, col in zip("xyz", comp_c):
+                if not g(col):
+                    data[col] = from_angles[axis] * u.dimensionless_unscaled
+
+
+def _complete_phases(data: QTable, given: set, source_type: str, circ: np.ndarray) -> None:
+    """For circular orbits MeanAnomaly and OrbitalPhase are the same quantity; for eccentric ones independent."""
+    spec = _schema(source_type)
+    if not ("MeanAnomaly" in spec and "OrbitalPhase" in spec and circ.any()):
+        return
+    ma, op = _values(data, "MeanAnomaly", source_type), _values(data, "OrbitalPhase", source_type)
+    if "MeanAnomaly" in given and "OrbitalPhase" in given:
+        diff = _angle_difference(ma, op)
+        bad = (diff > d.ANGLE_ATOL) & circ
+        if bad.any():
+            i = int(np.flatnonzero(bad)[0])
+            raise ValueError(
+                f"Inconsistent input: for circular orbits MeanAnomaly and OrbitalPhase must be equal; they differ in "
+                f"{bad.sum()} rows (e.g. row {i}: {ma[i]:.10g} vs {op[i]:.10g} rad). Give only one of them."
+            )
+    elif "OrbitalPhase" in given:
+        data["MeanAnomaly"] = np.where(circ, op, ma) * u.rad
+    else:
+        data["OrbitalPhase"] = np.where(circ, ma, op) * u.rad
+
+
+def _complete_sky(data: QTable, given: set, user_metadata: dict, source_type: str) -> None:
+    """Check sky positions given in several systems and express them in SkyCoordinateSystem."""
+    v = lambda c: _values(data, c, source_type)
+    pairs = {"Equatorial": ("RightAscension", "Declination"), "Ecliptic": ("EclipticLongitude", "EclipticLatitude")}
+    for system, (lon, lat) in pairs.items():
+        if (lon in given) != (lat in given):
+            raise ValueError(f"Sky position: give both {lon} and {lat}, or neither.")
+    gal = [f"Galactocentric{x}" for x in "XYZ"]
+    if any(c in given for c in gal) and not all(c in given for c in gal):
+        raise ValueError(f"Galactocentric position: give all of {gal}, or none.")
+    has = {s: p[0] in given for s, p in pairs.items()}
+    dist = _distance_or_none(data)
+
+    if has["Equatorial"] and has["Ecliptic"]:
+        ra, dec = EclipticSSB_to_EquatorialSSB(data["EclipticLongitude"], data["EclipticLatitude"], dist)
+        _check_sky_agree("RightAscension/Declination", v("RightAscension"), v("Declination"),
+                         "EclipticLongitude/EclipticLatitude", ra.to_value(u.rad), dec.to_value(u.rad))
+    if all(c in given for c in gal):
+        ra, dec, _ = GalactocentricCartesian_to_EquatorialSSB(*(data[c] for c in gal))
+        note = "(Galactocentric coordinates use the astropy default Galactocentric frame.) "
+        if has["Equatorial"]:
+            _check_sky_agree("RightAscension/Declination", v("RightAscension"), v("Declination"),
+                             "Galactocentric X/Y/Z", ra.to_value(u.rad), dec.to_value(u.rad), note)
+        elif has["Ecliptic"]:
+            ra_e, dec_e = EclipticSSB_to_EquatorialSSB(data["EclipticLongitude"], data["EclipticLatitude"], dist)
+            _check_sky_agree("EclipticLongitude/EclipticLatitude", ra_e.to_value(u.rad), dec_e.to_value(u.rad),
+                             "Galactocentric X/Y/Z", ra.to_value(u.rad), dec.to_value(u.rad), note)
+        if not has["Equatorial"]:
+            data["RightAscension"], data["Declination"] = ra.to(u.rad), dec.to(u.rad)
+            has["Equatorial"] = True
+
+    system = user_metadata["SkyCoordinateSystem"]
+    if system == "Equatorial" and not has["Equatorial"] and has["Ecliptic"]:
+        print("Converting ecliptic to equatorial coordinates...")
+        ra, dec = EclipticSSB_to_EquatorialSSB(data["EclipticLongitude"], data["EclipticLatitude"], dist)
+        data["RightAscension"], data["Declination"] = ra, dec
+    if system == "Ecliptic" and not has["Ecliptic"] and has["Equatorial"]:
+        print("Converting equatorial to ecliptic coordinates...")
+        lam, beta = EquatorialSSB_to_EclipticSSB(data["RightAscension"], data["Declination"], dist)
+        data["EclipticLongitude"], data["EclipticLatitude"] = lam, beta
+    # keep only the selected system
+    drop = gal + list(pairs["Ecliptic" if system == "Equatorial" else "Equatorial"])
+    for col in drop:
+        if col in data.colnames:
+            del data[col]
+
 
 def validate_and_complete_data(
-    data: QTable, 
-    user_metadata: dict, 
+    data: QTable,
+    user_metadata: dict,
     source_type: str,
     rng: np.random.RandomState | None = None,
 ) -> tuple[QTable, dict]:
     """
-    Completes missing optional astrophysical quantities in the QTable data
-    for a given source type by inferring or generating them.
+    Validates the input catalogue and completes the optional quantities that can be derived or sampled.
+    The table is modified in place (and returned).
 
     Args:
-        data (QTable): Input QTable with existing data
+        data (QTable): Input QTable with existing data (canonical column names, any compatible units)
         user_metadata (dict): metadata of the catalogue
         source_type (str): The type of source to guide optional column completion
         rng (np.random.RandomState, optional): random generator used to sample missing optional
@@ -273,25 +741,20 @@ def validate_and_complete_data(
 
     Returns:
         QTable: The completed data table
+        dict: The completed metadata
 
-    
     Raises:
-        ValueError: If required columns are missing or units are incorrect
-    """ 
+        ValueError: for unsupported source types, wrong metadata, missing required columns, columns with
+            wrong units, non-finite values or values outside the allowed ranges (define.BOUNDS), repeated IDs,
+            and redundant input columns that disagree.
+    """
 
     ##########################################################################################
-    # check for source type
+    # 1. metadata
     if source_type not in d.SOURCE_TYPE:
         raise ValueError(f"Selected source type {source_type} is not supported. Choose among: {d.SOURCE_TYPE}")
-    
-    ##########################################################################################
-    # check for CommonDatasetName entry in metadata
     if 'CommonDatasetName' not in user_metadata:
         raise ValueError(f"Entry 'CommonDatasetName' is required in metadata (e.g., 'mojito-light', 'mojito-heavy').")
-
-
-    ##########################################################################################
-    # check for metadata entries
 
     if 'NumberBinaries' in user_metadata and str(user_metadata['NumberBinaries']) != str(len(data)):
         warnings.warn(f"NumberBinaries={user_metadata['NumberBinaries']} in metadata, but the data has {len(data)} rows: using {len(data)}.")
@@ -313,401 +776,209 @@ def validate_and_complete_data(
     for usr_head in user_metadata.keys():
         if usr_head not in d.METADATA:
             raise ValueError(f"Wrong entry:'{usr_head}' in metadata.")
-    
-    ################################################################
-    P1 = d.COLUMNS[source_type]["REQUIRED_COLUMNS"]
+
+    ##########################################################################################
+    # 2-3. input values and required columns
+    _check_input_values(data, source_type)
+    given = set(data.colnames)
+    spec = _schema(source_type)
     P2 = d.COLUMNS[source_type]["OPTIONAL_COLUMNS"]
-
-    # Check for missing required columns, if those can be evaluated from other columns, remove them from the list of missing columns
-    missing_columns = [col for col in P1 if col not in data.colnames]
-
-    # Evaluate if binaries are circular and if Redshift is available
-    is_circular = _eccentricity_is_zero_or_absent(data)
-    has_redshift = "LuminosityDistance" in data.colnames or "Redshift" in data.colnames
-
-    if ("LuminosityDistance" in missing_columns 
-        and "Redshift" in data.colnames
-    ):
-        missing_columns.remove("LuminosityDistance")
-        warnings.warn("LuminosityDistance will be evaluated from Redshift.")
-
-    # Check for missing OrbitalFrequencySourceFrame
-    if "OrbitalFrequencySourceFrame" in missing_columns:
-        # Path 1: From SSB frame (requires Redshift)
-        if has_redshift and "OrbitalFrequencySSBFrame" in data.colnames:
-            missing_columns.remove("OrbitalFrequencySourceFrame")
-            warnings.warn("OrbitalFrequencySourceFrame will be derived from OrbitalFrequencySSBFrame and Redshift.")
-        
-        # Path 2: From GW frequency in circular orbit (can be from either frame)
-        elif is_circular:
-            if "GW22FrequencySourceFrame" in data.colnames:
-                missing_columns.remove("OrbitalFrequencySourceFrame")
-                warnings.warn("OrbitalFrequencySourceFrame will be derived from GW22FrequencySourceFrame (assuming circular orbit).")
-            elif has_redshift and "GW22FrequencySSBFrame" in data.colnames:
-                missing_columns.remove("OrbitalFrequencySourceFrame")
-                warnings.warn("OrbitalFrequencySourceFrame will be derived from GW22FrequencySSBFrame and Redshift (assuming circular orbit).")
-
-    # Check for missing GW22FrequencySourceFrame
-    if "GW22FrequencySourceFrame" in missing_columns:
-        # Path 1: From SSB frame (requires Redshift)
-        if has_redshift and "GW22FrequencySSBFrame" in data.colnames:
-            missing_columns.remove("GW22FrequencySourceFrame")
-            warnings.warn("GW22FrequencySourceFrame will be derived from GW22FrequencySSBFrame and Redshift.")
-
-        # Path 2: From Orbital frequency in circular orbit
-        elif is_circular and "OrbitalFrequencySourceFrame" in data.colnames:
-            missing_columns.remove("GW22FrequencySourceFrame")
-            warnings.warn("GW22FrequencySourceFrame will be derived from OrbitalFrequencySourceFrame (assuming circular orbit).")
-    
-    ##################################################################################################################
-
-    if ("PrimaryMassSourceFrame" in missing_columns 
-        and "PrimaryMassSSBFrame" in data.colnames
-    ):
-        missing_columns.remove("PrimaryMassSourceFrame")
-        warnings.warn("PrimaryMassSourceFrame not present, will use PrimaryMassSSBFrame.")
-
-    if ("SecondaryMassSourceFrame" in missing_columns 
-        and "SecondaryMassSSBFrame" in data.colnames
-    ):
-        missing_columns.remove("SecondaryMassSourceFrame")
-        warnings.warn("SecondaryMassSourceFrame not present, will use SecondaryMassSSBFrame.")
-
-    if ("PrimarySpinParameter" in missing_columns 
-        and "PrimarySpinCompZ" in data.colnames
-    ):
-        missing_columns.remove("PrimarySpinParameter")
-        warnings.warn("PrimarySpinCompZ will be used assuming aligned spins.")
-
-    if ("SecondarySpinParameter" in missing_columns 
-        and "SecondarySpinCompZ" in data.colnames
-    ):
-        missing_columns.remove("SecondarySpinParameter")
-        warnings.warn("SecondarySpinCompZ will be used assuming aligned spins.")
-
-    ##################################################################################################################
-    if source_type in ["StellarBinaryWDWD"]:
-        if "GW22FrequencyDerivativeSourceFrame" in missing_columns:
-            missing_columns.remove("GW22FrequencyDerivativeSourceFrame")
-            warnings.warn("GW22FrequencyDerivativeSourceFrame will be derived from leading order fdot formula assuming circular orbit.")
-
-    ##################################################################################################################
-    ##################################################################################################################
-    # throw error if we are missing required columns that cannot be derived from other columns, otherwise print warnings for the ones that can be derived
-
-    if missing_columns:
-        raise ValueError(f"Missing required columns: {missing_columns}")
-
+    v = lambda c: _values(data, c, source_type)
+    _check_required(data, source_type)
     missing_columns_op = [col for col in P2 if col not in data.colnames]
     if missing_columns_op:
         warnings.warn(f"Optional columns not provided: {missing_columns_op}")
 
-    ##################################################################################################################
-    ##################################################################################################################
-
-    # Add Redshift if missing: zero for (galactic) WD-WD, otherwise from LuminosityDistance
-    if "Redshift" not in data.colnames and source_type == "StellarBinaryWDWD":
-        data["Redshift"] = np.zeros(len(data)) * u.dimensionless_unscaled
-    if ("Redshift" not in data.colnames 
-        and "LuminosityDistance" in data.colnames
-    ):
-        data["Redshift"] = dL_to_z_interp(data["LuminosityDistance"].to_value(u.Mpc)) * u.dimensionless_unscaled
-
-    # Add LuminosityDistance if missing and Redshift is available
-    if ("LuminosityDistance" not in data.colnames 
-        and "Redshift" in data.colnames
-    ):
-        data["LuminosityDistance"] = Planck15.luminosity_distance(data["Redshift"]).to("Mpc")
-
-    ##################################################################################################################
-    ##################################################################################################################
-
-    # We loop until a full pass over the data makes no new columns.
-    columns_added_in_pass = True
-    while columns_added_in_pass:
-        columns_added_in_pass = False
-
-        # --- Priority 1: Derivations for circular orbits (f_gw = 2 * f_orb) ---
-        # Use the pre-calculated 'is_circular' variable.
-        if is_circular:
-            # Try to derive Orbital from GW frequencies
-            if "OrbitalFrequencySourceFrame" not in data.colnames and "GW22FrequencySourceFrame" in data.colnames:
-                print("Deriving OrbitalFrequencySourceFrame from GW22FrequencySourceFrame (assuming circular orbit)...")
-                data["OrbitalFrequencySourceFrame"] = data["GW22FrequencySourceFrame"] / 2
-                columns_added_in_pass = True
-                continue # Restart loop to re-evaluate what's available
-
-            if "OrbitalFrequencySSBFrame" not in data.colnames and "GW22FrequencySSBFrame" in data.colnames:
-                print("Deriving OrbitalFrequencySSBFrame from GW22FrequencySSBFrame (assuming circular orbit)...")
-                data["OrbitalFrequencySSBFrame"] = data["GW22FrequencySSBFrame"] / 2
-                columns_added_in_pass = True
-                continue
-
-            # Try to derive GW from Orbital frequencies
-            if "GW22FrequencySourceFrame" not in data.colnames and "OrbitalFrequencySourceFrame" in data.colnames:
-                print("Deriving GW22FrequencySourceFrame from OrbitalFrequencySourceFrame (assuming circular orbit)...")
-                data["GW22FrequencySourceFrame"] = data["OrbitalFrequencySourceFrame"] * 2
-                columns_added_in_pass = True
-                continue
-
-            if "GW22FrequencySSBFrame" not in data.colnames and "OrbitalFrequencySSBFrame" in data.colnames:
-                print("Deriving GW22FrequencySSBFrame from OrbitalFrequencySSBFrame (assuming circular orbit)...")
-                data["GW22FrequencySSBFrame"] = data["OrbitalFrequencySSBFrame"] * 2
-                columns_added_in_pass = True
-                continue
-
-        # --- Priority 2: Redshift-based frame transformations (always hold true) ---
-        if "Redshift" in data.colnames:
-            # Derive Source Frame from SSB Frame
-            if "OrbitalFrequencySourceFrame" not in data.colnames and "OrbitalFrequencySSBFrame" in data.colnames:
-                print("Deriving OrbitalFrequencySourceFrame from OrbitalFrequencySSBFrame (using redshift)...")
-                data["OrbitalFrequencySourceFrame"] = data["OrbitalFrequencySSBFrame"] * (1 + data["Redshift"])
-                columns_added_in_pass = True
-                continue
-
-            if "GW22FrequencySourceFrame" not in data.colnames and "GW22FrequencySSBFrame" in data.colnames:
-                print("Deriving GW22FrequencySourceFrame from GW22FrequencySSBFrame (using redshift)...")
-                data["GW22FrequencySourceFrame"] = data["GW22FrequencySSBFrame"] * (1 + data["Redshift"])
-                columns_added_in_pass = True
-                continue
-
-            # Derive SSB Frame from Source Frame
-            if "OrbitalFrequencySSBFrame" not in data.colnames and "OrbitalFrequencySourceFrame" in data.colnames:
-                print("Deriving OrbitalFrequencySSBFrame from OrbitalFrequencySourceFrame (using redshift)...")
-                data["OrbitalFrequencySSBFrame"] = data["OrbitalFrequencySourceFrame"] / (1 + data["Redshift"])
-                columns_added_in_pass = True
-                continue
-            
-            if "GW22FrequencySSBFrame" not in data.colnames and "GW22FrequencySourceFrame" in data.colnames:
-                print("Deriving GW22FrequencySSBFrame from GW22FrequencySourceFrame (using redshift)...")
-                data["GW22FrequencySSBFrame"] = data["GW22FrequencySourceFrame"] / (1 + data["Redshift"])
-                columns_added_in_pass = True
-                continue
-
-    # Add PolarAnglePrimarySpin if missing, assume aligned spins
-    if ("PolarAnglePrimarySpin" not in data.colnames 
-        and source_type in ["MBHB","StellarBinaryBHBH","StellarBinaryBHNS"]
-    ):
-        data["PolarAnglePrimarySpin"] = np.zeros(len(data)) * u.Unit("rad")
-
-    # Add PolarAngleSecondarySpin if missing, assume aligned spins
-    if ("PolarAngleSecondarySpin" not in data.colnames 
-        and source_type in ["MBHB","StellarBinaryBHBH"]
-    ):
-        data["PolarAngleSecondarySpin"] = np.zeros(len(data)) * u.Unit("rad")
-
-    # Add Eccentricity if missing
+    is_circular = _eccentricity_is_zero_or_absent(data)
     if "Eccentricity" not in data.colnames:
-        data["Eccentricity"] = np.zeros(len(data)) * u.Unit("")
+        data["Eccentricity"] = np.zeros(len(data)) * u.dimensionless_unscaled
+    circ = v("Eccentricity") == 0
 
-    # Add masses in source frame if missing
-    if ("PrimaryMassSourceFrame" not in data.colnames 
-        and "PrimaryMassSSBFrame" in data.colnames 
-        and "Redshift" in data.colnames
-    ):
-        data["PrimaryMassSourceFrame"] = data["PrimaryMassSSBFrame"]/(1+data["Redshift"])
+    ##########################################################################################
+    # distance and redshift
+    gal = [f"Galactocentric{x}" for x in "XYZ"]
+    if all(c in given for c in gal):
+        _, _, dist = GalactocentricCartesian_to_EquatorialSSB(*(data[c] for c in gal))
+        if "LuminosityDistance" in given:
+            _agree("LuminosityDistance", v("LuminosityDistance"), "the distance from Galactocentric X/Y/Z",
+                   dist.to_value(u.Mpc), np.ones(len(data), dtype=bool), "distance")
+        elif "LuminosityDistance" in spec:
+            data["LuminosityDistance"] = dist.to(u.Mpc)
 
-    if ("SecondaryMassSourceFrame" not in data.colnames 
-        and "SecondaryMassSSBFrame" in data.colnames 
-        and "Redshift" in data.colnames
-    ):
-        data["SecondaryMassSourceFrame"] = data["SecondaryMassSSBFrame"]/(1+data["Redshift"])
+    if "Redshift" in given and "LuminosityDistance" in data.colnames:
+        dL_from_z = Planck15.luminosity_distance(v("Redshift")).to_value(u.Mpc)
+        dL_atol = Planck15.luminosity_distance(d.COSMOLOGY_ATOL_Z).to_value(u.Mpc)
+        _agree("LuminosityDistance", v("LuminosityDistance"), "the Planck15 distance of Redshift", dL_from_z,
+               np.ones(len(data), dtype=bool), "distance and redshift", rtol=d.COSMOLOGY_RTOL, atol=dL_atol)
+    if "Redshift" not in data.colnames and source_type == "StellarBinaryWDWD":
+        data["Redshift"] = np.zeros(len(data)) * u.dimensionless_unscaled  # galactic binaries
+    if "Redshift" not in data.colnames and "LuminosityDistance" in data.colnames:
+        data["Redshift"] = _z_from_dL(v("LuminosityDistance")) * u.dimensionless_unscaled
+    if "LuminosityDistance" not in data.colnames and "Redshift" in given and "LuminosityDistance" in spec:
+        if np.all(v("Redshift") > 0):
+            data["LuminosityDistance"] = Planck15.luminosity_distance(v("Redshift")).to(u.Mpc)
+        elif "LuminosityDistance" in d.COLUMNS[source_type]["REQUIRED_COLUMNS"]:
+            raise ValueError("LuminosityDistance is required and cannot be derived from Redshift = 0 "
+                             f"(rows {np.flatnonzero(v('Redshift') == 0)[:5].tolist()}): give LuminosityDistance.")
 
-    # Add masses in SSB frame if missing
-    if ("PrimaryMassSSBFrame" not in data.colnames 
-        and "PrimaryMassSourceFrame" in data.colnames 
-        and "Redshift" in data.colnames
-    ):
-        data["PrimaryMassSSBFrame"] = data["PrimaryMassSourceFrame"]*(1+data["Redshift"])
+    ##########################################################################################
+    # 4. redundant inputs (frames, circular orbits, masses)
+    _masses_from_combinations(data, source_type)
+    _check_redundant_inputs(data, given, source_type, circ)
 
-    if ("SecondaryMassSSBFrame" not in data.colnames 
-        and "SecondaryMassSourceFrame" in data.colnames 
-        and "Redshift" in data.colnames
-    ):
-        data["SecondaryMassSSBFrame"] = data["SecondaryMassSourceFrame"]*(1+data["Redshift"])
+    ##########################################################################################
+    # 5. completion: frequencies and their derivatives (only columns defined for the source type)
+    zp1 = 1 + v("Redshift")
+    rules = [  # (target, source, factor) target = source * factor
+        ("OrbitalFrequencySourceFrame", "GW22FrequencySourceFrame", 0.5, True),
+        ("OrbitalFrequencySSBFrame", "GW22FrequencySSBFrame", 0.5, True),
+        ("GW22FrequencySourceFrame", "OrbitalFrequencySourceFrame", 2.0, True),
+        ("GW22FrequencySSBFrame", "OrbitalFrequencySSBFrame", 2.0, True),
+        ("OrbitalFrequencySourceFrame", "OrbitalFrequencySSBFrame", zp1, False),
+        ("GW22FrequencySourceFrame", "GW22FrequencySSBFrame", zp1, False),
+        ("OrbitalFrequencySSBFrame", "OrbitalFrequencySourceFrame", 1 / zp1, False),
+        ("GW22FrequencySSBFrame", "GW22FrequencySourceFrame", 1 / zp1, False),
+        ("OrbitalFrequencyDerivativeSourceFrame", "GW22FrequencyDerivativeSourceFrame", 0.5, True),
+        ("GW22FrequencyDerivativeSourceFrame", "OrbitalFrequencyDerivativeSourceFrame", 2.0, True),
+        ("OrbitalFrequencyDerivativeSourceFrame", "OrbitalFrequencyDerivativeSSBFrame", zp1 ** 2, False),
+        ("OrbitalFrequencyDerivativeSSBFrame", "OrbitalFrequencyDerivativeSourceFrame", zp1 ** -2, False),
+    ]
+    added = True
+    while added:
+        added = False
+        for target, source, factor, needs_circular in rules:
+            if target in spec and target not in data.colnames and source in data.colnames \
+                    and (is_circular or not needs_circular):
+                if VERBOSE:
+                    print(f"Deriving {target} from {source}...")
+                data[target] = data[source] * factor
+                added = True
 
-    ##### Check Sky coordinates if those were already provided
-    if user_metadata["SkyCoordinateSystem"] == "Equatorial":
-        # convert ecliptic to equatorial
-        if ("RightAscension" not in data.colnames or "Declination" not in data.colnames) and ("EclipticLongitude" in data.colnames and "EclipticLatitude" in data.colnames):
-            print("Converting ecliptic to equatorial coordinates...")
+    # masses in the source and SSB frames
+    for body in ("Primary", "Secondary"):
+        src, ssb = f"{body}MassSourceFrame", f"{body}MassSSBFrame"
+        if src not in data.colnames and ssb in data.colnames:
+            data[src] = data[ssb] / zp1
+        if ssb in spec and ssb not in data.colnames and src in data.colnames:
+            data[ssb] = data[src] * zp1
+    _check_mass_combinations(data, given, source_type)
 
-            ra, dec = EclipticSSB_to_EquatorialSSB(data["EclipticLongitude"], data["EclipticLatitude"], _distance_or_none(data))
-            data["RightAscension"] = ra
-            data["Declination"] = dec
+    ##########################################################################################
+    # sky position, spins, sampled angles, phases
+    _complete_sky(data, given, user_metadata, source_type)
+    _complete_spins(data, given, source_type, rng)
 
-        # convert galactocentric to equatorial
-        if ("RightAscension" not in data.colnames or "Declination" not in data.colnames) and ("GalactocentricX" in data.colnames and "GalactocentricY" in data.colnames and "GalactocentricZ" in data.colnames):
-            print("Converting galactocentric to equatorial coordinates...")
-            ra, dec, dist = GalactocentricCartesian_to_EquatorialSSB(data["GalactocentricX"], data["GalactocentricY"], data["GalactocentricZ"])
-            data["RightAscension"] = ra
-            data["Declination"] = dec
-            data["LuminosityDistance"] = dist.to("Mpc")
-
-        # cleaning, if multiple coordinate systems were provided, keep only the equatorial one
-        for col in ["EclipticLongitude", "EclipticLatitude", "GalactocentricX", "GalactocentricY", "GalactocentricZ"]:
-            if col in data.colnames:
-                del data[col]
-
-    if user_metadata["SkyCoordinateSystem"] == "Ecliptic":
-        # convert equatorial to ecliptic
-        if ("EclipticLongitude" not in data.colnames or "EclipticLatitude" not in data.colnames) and ("RightAscension" in data.colnames and "Declination" in data.colnames):
-            print("Converting equatorial to ecliptic coordinates...")
-
-            lam, beta = EquatorialSSB_to_EclipticSSB(data["RightAscension"], data["Declination"], _distance_or_none(data))
-            data["EclipticLongitude"] = lam
-            data["EclipticLatitude"] = beta
-
-        # convert galactocentric to ecliptic
-        if ("EclipticLongitude" not in data.colnames or "EclipticLatitude" not in data.colnames) and ("GalactocentricX" in data.colnames and "GalactocentricY" in data.colnames and "GalactocentricZ" in data.colnames):
-            print("Converting galactocentric to ecliptic coordinates...")
-            lam, beta, dist = GalactocentricCartesian_to_EclipticSSB(data["GalactocentricX"], data["GalactocentricY"], data["GalactocentricZ"])
-            data["EclipticLongitude"] = lam
-            data["EclipticLatitude"] = beta
-            data["LuminosityDistance"] = dist.to("Mpc")
-
-        # cleaning, if multiple coordinate systems were provided, keep only the equatorial one
-        for col in ["RightAscension", "Declination", "GalactocentricX", "GalactocentricY", "GalactocentricZ"]:
-            if col in data.colnames:
-                del data[col]
-    
-    ##################################################################################################################
-    ##################################################################################################################
-    ##### Populate other optional fields based on spec
     for column in P2:
         if column not in data.colnames and "sampling" in P2[column]:
-
             if user_metadata["SkyCoordinateSystem"] == "Equatorial" and column in ["EclipticLongitude","EclipticLatitude"]:
                 continue
-
             if user_metadata["SkyCoordinateSystem"] == "Ecliptic" and column in ["RightAscension","Declination"]:
                 continue
+            data[column] = _sample_column(P2[column], len(data), rng)
 
-            col_range = P2[column]["range"]
-            samples = (rng if rng is not None else np.random).uniform(col_range[0], col_range[1], size=len(data))
+    _complete_phases(data, given, source_type, circ)
 
-            if P2[column]["sampling"] == "uniform":
-                values = samples
-            elif P2[column]["sampling"] == "cos_uniform":  # polar angles in [0, pi]
-                values = np.arccos(samples)
-            elif P2[column]["sampling"] == "sin_uniform":  # latitudes in [-pi/2, pi/2]
-                values = np.arcsin(samples)
-            else:
-                raise ValueError(f"Provide correct sampling option for {column}!")
-
-            data[column] = values * u.Unit(P2[column]["unit"])
-
-    # if we have MeanAnomaly and we are in circular case, as those would be redundant, 
-    # we can populate OrbitalPhase with MeanAnomaly values (as they would be the same)
-    if "MeanAnomaly" in data.colnames and "OrbitalPhase" in data.colnames and is_circular:
-        data["OrbitalPhase"] = data["MeanAnomaly"]  
-
-    ##################################################################################################################
-    ##################################################################################################################
-    ##### Add source specific columns
-    # Add spin components projected over axes such that the orbital angular momentum is along z
-
-    if source_type == "MBHB":
-
-        if "PrimarySpinCompX" in data.colnames and "PrimarySpinCompY" in data.colnames and "PrimarySpinCompZ" in data.colnames \
-        and "SecondarySpinCompX" in data.colnames and "SecondarySpinCompY" in data.colnames and "SecondarySpinCompZ" in data.colnames:
-            pass  # all spin components are already provided, no need to compute them
-        elif "PrimarySpinParameter" in data.colnames and "PolarAnglePrimarySpin" in data.colnames and "AzimuthalAnglePrimarySpin" in data.colnames:
-            data["PrimarySpinCompX"]   = data["PrimarySpinParameter"]  *np.sin(data["PolarAnglePrimarySpin"])  *np.cos(data["AzimuthalAnglePrimarySpin"])
-            data["PrimarySpinCompY"]   = data["PrimarySpinParameter"]  *np.sin(data["PolarAnglePrimarySpin"])  *np.sin(data["AzimuthalAnglePrimarySpin"])
-            data["PrimarySpinCompZ"]   = data["PrimarySpinParameter"]  *np.cos(data["PolarAnglePrimarySpin"])
-            data["SecondarySpinCompX"] = data["SecondarySpinParameter"]*np.sin(data["PolarAngleSecondarySpin"])*np.cos(data["AzimuthalAngleSecondarySpin"])
-            data["SecondarySpinCompY"] = data["SecondarySpinParameter"]*np.sin(data["PolarAngleSecondarySpin"])*np.sin(data["AzimuthalAngleSecondarySpin"])
-            data["SecondarySpinCompZ"] = data["SecondarySpinParameter"]*np.cos(data["PolarAngleSecondarySpin"])
-        elif "PrimarySpinCompZ" in data.colnames and "SecondarySpinCompZ" in data.colnames:
-            pass  # assume aligned spins
-        else:
-            raise ValueError("For MBHB sources, either provide PrimarySpinParameter and SecondarySpinParameter along with their angles, or provide PrimarySpinCompZ and SecondarySpinCompZ assuming aligned spins.") 
-
-        # cleaning
-        for col in ["PrimarySpinParameter", "SecondarySpinParameter", "PolarAnglePrimarySpin", "PolarAngleSecondarySpin", "AzimuthalAnglePrimarySpin", "AzimuthalAngleSecondarySpin"]:
-            if col in data.colnames:
-                del data[col]
-
-    if source_type in ["StellarBinaryWDWD"]:
-        # Add Amplitude if missing
-        if "Amplitude" not in data.colnames \
-        and "OrbitalFrequencySourceFrame" in data.colnames \
-        and "PrimaryMassSourceFrame" in data.colnames \
-        and "SecondaryMassSourceFrame" in data.colnames and "LuminosityDistance" in data.colnames:
+    ##########################################################################################
+    # WD-WD: amplitude and frequency derivative from the masses (GR, circular orbit)
+    has_masses = "PrimaryMassSourceFrame" in data.colnames and "SecondaryMassSourceFrame" in data.colnames
+    if source_type == "StellarBinaryWDWD":
+        if "Amplitude" not in data.colnames and has_masses and "GW22FrequencySourceFrame" in data.colnames \
+                and "LuminosityDistance" in data.colnames:
             data["Amplitude"] = evaluate_GW_amplitude(data)
-
-        # add GW22FrequencyDerivativeSourceFrame if missing
-        if "GW22FrequencyDerivativeSourceFrame" not in data.colnames \
-        and "GW22FrequencySourceFrame" in data.colnames \
-        and "PrimaryMassSourceFrame" in data.colnames \
-        and "SecondaryMassSourceFrame" in data.colnames:
+        if "GW22FrequencyDerivativeSourceFrame" not in data.colnames and has_masses \
+                and "GW22FrequencySourceFrame" in data.colnames:
+            warnings.warn("GW22FrequencyDerivativeSourceFrame derived from the masses (GR, circular orbit).")
             data["GW22FrequencyDerivativeSourceFrame"] = GW_frequency_derivative(data)
+            for target, source, factor, needs_circular in rules[-4:]:
+                if target in spec and target not in data.colnames and source in data.colnames \
+                        and (is_circular or not needs_circular):
+                    data[target] = data[source] * factor
 
-    ##################################################################################################################
-    ##################################################################################################################
-    # Add coalescence time estimate if missing (Peters approximation)
+    ##########################################################################################
+    # times to coalescence
     if "TimeCoalescencePetersSourceFrame" not in data.colnames:
         if "TimeCoalescencePetersSSBFrame" in data.colnames:
-            # given in the SSB frame: keep it and convert
-            data["TimeCoalescencePetersSourceFrame"] = data["TimeCoalescencePetersSSBFrame"]/(1+data["Redshift"])
+            data["TimeCoalescencePetersSourceFrame"] = data["TimeCoalescencePetersSSBFrame"] / zp1
         else:
             if VERBOSE:
                 print("Computing coalescence time using Peters approximation...")
             data["TimeCoalescencePetersSourceFrame"] = merger_time(data)
-            data["TimeCoalescencePetersSSBFrame"] = data["TimeCoalescencePetersSourceFrame"]*(1+data["Redshift"])
-    elif "TimeCoalescencePetersSSBFrame" not in data.colnames:
-        data["TimeCoalescencePetersSSBFrame"] = data["TimeCoalescencePetersSourceFrame"]*(1+data["Redshift"])
-
+    if "TimeCoalescencePetersSSBFrame" not in data.colnames:
+        data["TimeCoalescencePetersSSBFrame"] = data["TimeCoalescencePetersSourceFrame"] * zp1
     if "TimeCoalescenceSourceFrame" not in data.colnames and "TimeCoalescenceSSBFrame" in data.colnames:
-        data["TimeCoalescenceSourceFrame"] = data["TimeCoalescenceSSBFrame"]/(1+data["Redshift"])
-
-    ##################################################################################################################
-    ##################################################################################################################
-    # Add reference time if missing
+        data["TimeCoalescenceSourceFrame"] = data["TimeCoalescenceSSBFrame"] / zp1
+    if "TimeCoalescenceSSBFrame" not in data.colnames and "TimeCoalescenceSourceFrame" in data.colnames:
+        data["TimeCoalescenceSSBFrame"] = data["TimeCoalescenceSourceFrame"] * zp1
     if "TimeReferenceSSBFrame" not in data.colnames:
         data["TimeReferenceSSBFrame"] = np.zeros(len(data)) * u.Unit("s")
 
-    # check if primary mass is larger than secondary mass; if not, swap ALL primary/secondary quantities
-    # (masses, spins, spin angles and components) so that each spin stays with its body
-    if "PrimaryMassSourceFrame" in data.colnames and "SecondaryMassSourceFrame" in data.colnames:
-        swapped_indices = np.asarray(data["PrimaryMassSourceFrame"] < data["SecondaryMassSourceFrame"])
-        if np.any(swapped_indices):
-            pairs = [(c, "Secondary" + c[len("Primary"):]) for c in data.colnames
-                     if c.startswith("Primary") and "Secondary" + c[len("Primary"):] in data.colnames]
-            warnings.warn(f"{swapped_indices.sum()} entries have PrimaryMassSourceFrame < SecondaryMassSourceFrame. "
+    ##########################################################################################
+    # primary = heavier body: swap ALL primary/secondary quantities (masses, spins, spin angles, components)
+    if has_masses:
+        swapped = np.asarray(data["PrimaryMassSourceFrame"] < data["SecondaryMassSourceFrame"])
+        if np.any(swapped):
+            pairs = [(c, c.replace("Primary", "Secondary")) for c in data.colnames
+                     if "Primary" in c and c.replace("Primary", "Secondary") in data.colnames]
+            unpaired = [c for c in data.colnames if "Primary" in c and c.replace("Primary", "Secondary") not in spec]
+            if unpaired:
+                raise ValueError(
+                    f"{swapped.sum()} entries have PrimaryMassSourceFrame < SecondaryMassSourceFrame, but for "
+                    f"{source_type} the primary has quantities the secondary does not ({unpaired}): the primary "
+                    f"must be the heavier body (e.g. row {int(np.flatnonzero(swapped)[0])})."
+                )
+            warnings.warn(f"{swapped.sum()} entries have PrimaryMassSourceFrame < SecondaryMassSourceFrame. "
                           f"Swapping primary and secondary quantities: {[p for p, _ in pairs]}.")
             for prim, sec in pairs:
-                temp = data[prim][swapped_indices].copy()
-                data[prim][swapped_indices] = data[sec][swapped_indices]
-                data[sec][swapped_indices] = temp
+                temp = data[prim][swapped].copy()
+                data[prim][swapped] = data[sec][swapped]
+                data[sec][swapped] = temp
 
-    # Add chirp mass SSB frame, total mass SSB frame and mass-ratio
-    has_masses = "PrimaryMassSourceFrame" in data.colnames and "SecondaryMassSourceFrame" in data.colnames
-    if "ChirpMassSSBFrame" not in data.colnames and has_masses:
-        data["ChirpMassSSBFrame"] = ((data["PrimaryMassSourceFrame"]*data["SecondaryMassSourceFrame"])**(3/5)/(data["PrimaryMassSourceFrame"]+data["SecondaryMassSourceFrame"])**(1/5))*(1+data["Redshift"])
-    if "TotalMassSSBFrame" not in data.colnames and has_masses:
-        data["TotalMassSSBFrame"] = (data["PrimaryMassSourceFrame"]+data["SecondaryMassSourceFrame"])*(1+data["Redshift"])
-    if "MassRatio" not in data.colnames and has_masses:
-        data["MassRatio"] = data["SecondaryMassSourceFrame"]/data["PrimaryMassSourceFrame"]
-    if "MassRatio" in data.colnames and "MassRatioBig" not in data.colnames:
-        larger_than_one_indices = data["MassRatio"] > 1
-        # if len( larger_than_one_indices ) > 0 and len(larger_than_one_indices[larger_than_one_indices]) != len(data):
-        #     raise ValueError("MassRatio column has mixed q < 1  and q > 1.")
-        if np.any(larger_than_one_indices):
+    # chirp mass, total mass and mass ratios (given ones were checked against the masses)
+    if has_masses:
+        m1, m2 = data["PrimaryMassSourceFrame"], data["SecondaryMassSourceFrame"]
+        if "ChirpMassSSBFrame" in spec:
+            data["ChirpMassSSBFrame"] = (m1 * m2) ** (3 / 5) / (m1 + m2) ** (1 / 5) * zp1
+        if "TotalMassSSBFrame" in spec:
+            data["TotalMassSSBFrame"] = (m1 + m2) * zp1
+        data["MassRatio"] = (m2 / m1).to(u.dimensionless_unscaled)
+    elif "MassRatio" in data.colnames or "MassRatioBig" in data.colnames:
+        q = v("MassRatio") if "MassRatio" in data.colnames else 1 / v("MassRatioBig")
+        if np.any(q > 1):
             warnings.warn("Inverting the mass ratio to ensure MassRatio <= 1.")
-            data["MassRatio"][larger_than_one_indices] = 1/data["MassRatio"][larger_than_one_indices]
+        data["MassRatio"] = np.minimum(q, 1 / q) * u.dimensionless_unscaled
+    if "MassRatio" in data.colnames:
+        data["MassRatioBig"] = 1 / data["MassRatio"]
 
-    if "MassRatio" not in data.colnames and "MassRatioBig" in data.colnames:
-        data["MassRatio"] = 1/data["MassRatioBig"]
-
-    if "MassRatioBig" not in data.colnames and "MassRatio" in data.colnames:
-        data["MassRatioBig"] = 1/data["MassRatio"]
-
-    # Final pass: express every column in the unit prescribed by define.py
+    ##########################################################################################
+    # 6. output: units of define.py, required columns, allowed ranges
     data = _enforce_schema_units(data, source_type)
+    _check_output(data, source_type)
 
     return data, user_metadata
+
+
+def _check_output(data: QTable, source_type: str) -> None:
+    """Every required column present; every numeric column finite (Peters times may be NaN) and in range."""
+    missing = [c for c in d.COLUMNS[source_type]["REQUIRED_COLUMNS"] if c not in data.colnames]
+    if missing:
+        raise ValueError(f"Missing required columns (they cannot be derived from the input): {missing}")
+    for col in data.colnames:
+        values = data[col]
+        if getattr(values, "dtype", None) is not None and values.dtype.kind in ("U", "S", "O"):
+            continue
+        if col in d.TEXT_COLUMNS:
+            continue
+        x = np.asarray(_values(data, col, source_type))
+        nan_allowed = col.startswith("TimeCoalescencePeters")
+        bad = ~np.isfinite(x) & ~(nan_allowed & np.isnan(x))
+        if bad.any():
+            raise ValueError(f"Derived column '{col}' has {bad.sum()} non-finite values "
+                             f"(e.g. row {int(np.flatnonzero(bad)[0])}). Please check the input.")
+        finite = np.isfinite(x)
+        clipped = x.copy()
+        clipped[finite] = _check_bounds(col, x[finite], u.Unit(_schema(source_type)[col]["unit"]), what="Derived column")
+        if np.any(clipped[finite] != x[finite]):
+            data[col] = clipped * u.Unit(_schema(source_type)[col]["unit"])
 
 
 def _distance_or_none(data: QTable):

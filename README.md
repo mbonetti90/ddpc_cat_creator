@@ -360,8 +360,13 @@ and a row. Nothing is silently corrected.
   (Planck15, loose tolerance `COSMOLOGY_RTOL` = 5% to allow other cosmologies); `LuminosityDistance` vs the
   galactocentric distance; sky positions given in several systems (`ANGLE_ATOL` = 1e-5 rad); spins (below).
   `Amplitude` and the frequency derivatives are *not* checked against the masses (e.g. interacting WD-WD).
-- **Distances**: the redshift is obtained from `LuminosityDistance` (Planck15) for distances between 4.4e-7 Mpc
-  and 1.3e6 Mpc (z from 1e-10 to 100); outside this range an error is raised. Galactic WD-WD have `Redshift` = 0.
+- **Distances and local sources**: sources in the Milky Way or in the Local Group have no cosmological redshift:
+  give `Redshift` = 0 together with their (non-zero) `LuminosityDistance`. `Redshift` = 0 is accepted for distances up
+  to Planck15 d_L(z = `COSMOLOGY_ATOL_Z` = 1e-3) ≈ 4.4 Mpc; frequencies, masses and times are then the same in
+  the source and SSB frames. Without a `Redshift` column, z = 0 is set for `StellarBinaryWDWD`; for the other types
+  z is obtained from `LuminosityDistance` (Planck15, for distances between 4.4e-7 Mpc and 1.3e6 Mpc, i.e. z from 1e-10
+  to 100; an error outside this range), with a warning for distances below 4.4 Mpc that recommends `Redshift` = 0
+  (e.g. galactic NS-WD).
 - **Spins** can be given as the magnitude `SpinParameter` (with or without `PolarAngle...Spin`,
   `AzimuthalAngle...Spin`), as the three components `SpinCompX/Y/Z`, or as `SpinCompZ` only (aligned spins).
   The output has **both** representations (magnitude + angles, and the components where `define.py` has them):

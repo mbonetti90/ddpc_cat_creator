@@ -131,9 +131,9 @@ def check_invariants(out, source_type, system):
     # cosmology
     if source_type == "StellarBinaryWDWD":
         assert np.all(V["Redshift"] == 0)
-    elif "LuminosityDistance" in V:
+    if "LuminosityDistance" in V:  # local sources: z = 0 up to the distance of z = COSMOLOGY_ATOL_Z
         close(V["LuminosityDistance"], Planck15.luminosity_distance(V["Redshift"]).to_value(u.Mpc), "z-dL",
-              rtol=d.COSMOLOGY_RTOL)
+              rtol=d.COSMOLOGY_RTOL, atol=Planck15.luminosity_distance(d.COSMOLOGY_ATOL_Z).to_value(u.Mpc))
     # Peters
     if "OrbitalFrequencySourceFrame" in V and "PrimaryMassSourceFrame" in V:
         m1, m2 = V["PrimaryMassSourceFrame"], V["SecondaryMassSourceFrame"]
@@ -160,9 +160,12 @@ def build_input(truth, source_type, rng, eccentric, spin_mode):
     take = lambda *cs: inp.update({c: truth[c] for c in cs if c in truth})
 
     # distance
-    dist_opts = ["dL", "both"] + (["z"] if source_type != "StellarBinaryWDWD" else []) \
-        + (["gal"] if has(*GAL) else []) + (["none"] if "LuminosityDistance" not in
-                                             d.COLUMNS[source_type]["REQUIRED_COLUMNS"] else [])
+    local = bool(np.all(truth["Redshift"].value == 0))  # galactic source: Redshift = 0 must be given (or WD-WD default)
+    if local and source_type != "StellarBinaryWDWD":
+        dist_opts = ["both"]
+    else:
+        dist_opts = ["dL", "both"] + (["z"] if not local else []) + (["gal"] if has(*GAL) else []) \
+            + (["none"] if "LuminosityDistance" not in d.COLUMNS[source_type]["REQUIRED_COLUMNS"] else [])
     dist = pick(dist_opts)
     if dist in ("dL", "both"):
         take("LuminosityDistance")
@@ -171,6 +174,8 @@ def build_input(truth, source_type, rng, eccentric, spin_mode):
     if dist == "none":
         free |= {"LuminosityDistance", "Amplitude"}
     has_z = dist != "none" or source_type == "StellarBinaryWDWD"
+    if local and dist == "both" and rng.random() < 0.5:
+        take(*GAL)  # galactocentric position of a galactic source, together with Redshift = 0
 
     # masses
     mass_opts = ["src", "src_ssb", "all"] + (["ssb", "mix"] if has_z else []) \
@@ -463,6 +468,42 @@ def test_mixed_circular_and_eccentric_rows():
     np.testing.assert_allclose(out["OrbitalPhase"].value[:5], t["MeanAnomaly"].value[:5])
     assert np.all(out["OrbitalPhase"].value[5:] != t["MeanAnomaly"].value[5:])
     check_invariants(out, "StellarBinaryBHBH", "Equatorial")
+
+
+def test_local_sources_redshift_zero():
+    """Galactic sources: Redshift = 0 with a non-zero distance; no frame change of frequencies and masses."""
+    t = make_truth("StellarBinaryNSWD", n=20, seed=21, eccentric=True)
+    inp = {c: t[c] for c in d.COLUMNS["StellarBinaryNSWD"]["REQUIRED_COLUMNS"]}
+    inp.update(Redshift=t["Redshift"], Eccentricity=t["Eccentricity"], **{c: t[c] for c in GAL})
+    inp["LuminosityDistance"] = inp["LuminosityDistance"].to(u.kpc)
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")  # no warning about the redshift
+        warnings.filterwarnings("ignore", message="(?!Redshift)")
+        out = run("StellarBinaryNSWD", inp)
+    assert np.all(out["Redshift"].value == 0)
+    np.testing.assert_allclose(out["LuminosityDistance"].value, t["LuminosityDistance"].value, rtol=1e-12)
+    for a, b in (("OrbitalFrequencySSBFrame", "OrbitalFrequencySourceFrame"),
+                 ("PrimaryMassSSBFrame", "PrimaryMassSourceFrame")):
+        np.testing.assert_array_equal(out[a].value, out[b].value)
+    check_invariants(out, "StellarBinaryNSWD", "Equatorial")
+
+
+def test_local_source_without_redshift_warns():
+    t = make_truth("StellarBinaryNSWD", n=5, seed=22)
+    inp = {c: t[c] for c in d.COLUMNS["StellarBinaryNSWD"]["REQUIRED_COLUMNS"]}
+    meta = {"CommonDatasetName": "t", "SkyCoordinateSystem": "Equatorial"}
+    with pytest.warns(UserWarning, match="give Redshift = 0"):
+        out, _ = func.validate_and_complete_data(to_qtable(inp), meta, "StellarBinaryNSWD",
+                                                 rng=np.random.RandomState(0))
+    assert np.all(out["Redshift"].value > 0) and np.all(out["Redshift"].value < 1e-5)  # Planck15, as asked
+
+
+def test_redshift_zero_far_away_raises():
+    t, inp = base_input("StellarBinaryBHBH")
+    inp["Redshift"] = np.zeros(10) * u.one  # sources at tens of Mpc or more
+    inp["LuminosityDistance"] = np.full(10, 50.0) * u.Mpc
+    with pytest.raises(ValueError, match="distance and redshift"):
+        run("StellarBinaryBHBH", inp)
 
 
 # ---------------------------------------------------------------------------------------------------------

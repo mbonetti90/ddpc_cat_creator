@@ -26,7 +26,7 @@ POPULATION = {
     "StellarBinaryBHBH": dict(m1=(5, 80), q=(0.2, 1), forb=(1e-3, 1e-2), z=(0.01, 0.3)),
     "StellarBinaryBHNS": dict(m1=(5, 30), m2=(1.1, 2.0), forb=(1e-3, 5e-2), z=(0.001, 0.05)),
     "StellarBinaryNSNS": dict(m1=(1.1, 2.0), q=(0.6, 1), forb=(1e-3, 5e-2), z=(0.001, 0.05)),
-    "StellarBinaryNSWD": dict(m1=(1.2, 2.0), m2=(0.2, 1.0), forb=(5e-4, 5e-3), z=(2e-7, 1e-5)),
+    "StellarBinaryNSWD": dict(m1=(1.2, 2.0), m2=(0.2, 1.0), forb=(5e-4, 5e-3), z=None),  # galactic: z = 0
     "StellarBinaryWDWD": dict(m1=(0.3, 1.2), q=(0.2, 1), forb=(5e-5, 5e-3), z=None),  # galactic: z = 0
 }
 
@@ -89,7 +89,7 @@ def make_truth(source_type, n=20, seed=0, eccentric=False, spin_mode="precessing
     m1, m2 = np.maximum(m1, m2), np.minimum(m1, m2)
 
     # distance and redshift
-    if pop["z"] is None:
+    if pop["z"] is None:  # local source: no cosmological redshift, distance within the Galaxy
         z = np.zeros(n)
         dL = U(0.1, 30) * 1e-3  # 0.1 - 30 kpc
     else:

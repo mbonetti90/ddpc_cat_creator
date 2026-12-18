@@ -810,10 +810,19 @@ def validate_and_complete_data(
         dL_atol = Planck15.luminosity_distance(d.COSMOLOGY_ATOL_Z).to_value(u.Mpc)
         _agree("LuminosityDistance", v("LuminosityDistance"), "the Planck15 distance of Redshift", dL_from_z,
                np.ones(len(data), dtype=bool), "distance and redshift", rtol=d.COSMOLOGY_RTOL, atol=dL_atol)
+    # local sources (Milky Way, Local Group): no cosmological redshift, z = 0 with a non-zero distance
     if "Redshift" not in data.colnames and source_type == "StellarBinaryWDWD":
-        data["Redshift"] = np.zeros(len(data)) * u.dimensionless_unscaled  # galactic binaries
+        warnings.warn("Redshift not given: set to 0 (galactic WD-WD).")
+        data["Redshift"] = np.zeros(len(data)) * u.dimensionless_unscaled
     if "Redshift" not in data.colnames and "LuminosityDistance" in data.colnames:
-        data["Redshift"] = _z_from_dL(v("LuminosityDistance")) * u.dimensionless_unscaled
+        dL = v("LuminosityDistance")
+        local = dL <= Planck15.luminosity_distance(d.COSMOLOGY_ATOL_Z).to_value(u.Mpc)
+        if local.any():
+            warnings.warn(f"Redshift derived from LuminosityDistance with Planck15 also for {local.sum()} sources "
+                          f"closer than {Planck15.luminosity_distance(d.COSMOLOGY_ATOL_Z):.3g} (z < "
+                          f"{d.COSMOLOGY_ATOL_Z:g}): for local sources (Milky Way, Local Group) give Redshift = 0 (no "
+                          "cosmological redshift).")
+        data["Redshift"] = _z_from_dL(dL) * u.dimensionless_unscaled
     if "LuminosityDistance" not in data.colnames and "Redshift" in given and "LuminosityDistance" in spec:
         if np.all(v("Redshift") > 0):
             data["LuminosityDistance"] = Planck15.luminosity_distance(v("Redshift")).to(u.Mpc)

@@ -51,6 +51,8 @@ from func import (
     write_hdf5_readme,
     set_verbose_true,
     set_verbose,
+    parse_metadata_file,
+    output_path,
 )
 
 # -------------------------------------------------------------------------
@@ -196,8 +198,9 @@ def write_temp_metadata_dict(
         os.makedirs("tmp")
     path = f"tmp/catalog_meta_{_TEMP_ID}.txt"
 
-    # Write key: value lines. Lists become 'a; b'; the Description is enclosed in triple double
-    # quotes so that it can span multiple lines and contain quotes, '#' and empty lines.
+    # Write key: value lines. Lists become 'a; b' and a ';' inside a value is written '\;'.
+    # The Description is enclosed in triple double quotes so that it can span multiple lines and
+    # contain quotes, '#' and empty lines.
     with open(path, "w", encoding="utf-8") as f:
         for k, v in meta.items():
             if isinstance(v, np.ndarray):
@@ -214,13 +217,15 @@ def write_temp_metadata_dict(
                 line_val = f'"""{v}"""'
             elif isinstance(v, (list, tuple)):
                 items = [str(x.decode("utf-8") if isinstance(x, bytes) else x) for x in v]
-                if any(";" in x for x in items):
-                    raise ValueError(f"Metadata '{k}': list items cannot contain ';' (used as list separator): {items}")
-                line_val = "; ".join(items)
+                if any("\n" in x for x in items):
+                    raise ValueError(f"Metadata '{k}' cannot span multiple lines (only the Description can).")
+                # ';' separates the items in the file: escape the ones inside an item
+                line_val = "; ".join(x.replace(";", "\\;") for x in items)
             else:
                 line_val = str(v)
                 if "\n" in line_val:
                     raise ValueError(f"Metadata '{k}' cannot span multiple lines (only the Description can).")
+                line_val = line_val.replace(";", "\\;")
             f.write(f"{k}: {line_val}\n")
 
     _register_temp_file(path)
@@ -364,7 +369,7 @@ def write_temp_inputs(
 
 ###########################################################################################
 ###########################################################################################
-def merge_hdf5(files, output, data_groups=("Binaries", "Astro"), delete_inputs=True):
+def merge_hdf5(files, output, data_groups=("Binaries", "Astro"), delete_inputs=True, overwrite=False):
     """
     Merge a list of HDF5 catalogues (e.g. chunks of the same catalogue) into a single output file.
 
@@ -376,6 +381,7 @@ def merge_hdf5(files, output, data_groups=("Binaries", "Astro"), delete_inputs=T
                                     The "Metadata" group (attributes only) is copied from the first file,
                                     with NumberBinaries set to the total number of rows.
     delete_inputs : bool         -- delete the input files (and their _readme.md) after a successful merge.
+    overwrite     : bool         -- replace `output` if it already exists (default: raise FileExistsError).
 
     All files are checked before writing: they must contain the same datasets in each group, the
     same SourceType and CommonDatasetName, and consistent row counts.
@@ -385,6 +391,8 @@ def merge_hdf5(files, output, data_groups=("Binaries", "Astro"), delete_inputs=T
         raise ValueError("No files to merge.")
     if os.path.abspath(output) in {os.path.abspath(f) for f in files}:
         raise ValueError("The output file cannot be one of the input files.")
+    if os.path.exists(output) and not overwrite:
+        raise FileExistsError(f"{output} already exists. Pass overwrite=True to replace it.")
 
     # ── 0. Check that the files are compatible ──────────────────────────────
     def describe(fname):
@@ -483,13 +491,15 @@ def process_catalog(
     update: bool = False,
     update_replace: bool = False,
     verbose: bool = False,
+    overwrite: bool = False,
 ):
     """
     Programmatic entrypoint that performs the same operations as main().
 
     Modes (exactly one):
       - create (default): needs input_data, input_metadata and output. The file is written to
-        `<output without .hdf5>_<CommonDatasetName>.hdf5`.
+        `<output without .hdf5>_<CommonDatasetName>.hdf5`. If that file exists, FileExistsError is
+        raised (before any processing) unless overwrite=True.
       - read: needs only `read` (exact path of an existing catalogue).
       - update / update_replace: needs input_data, input_metadata and output, where output is the
         exact path of an existing catalogue (e.g. the `..._<CommonDatasetName>.hdf5` written by create).
@@ -530,9 +540,21 @@ def process_catalog(
                 "If you have in-memory data, use write_temp_inputs() to create temporary files."
             )
 
+    if overwrite and mode != "create":
+        raise ValueError("overwrite applies only to create mode (use update_replace to change an existing file).")
+
     try:
         ######################################################################################
         if mode == "create":
+            # check the output first: processing a large catalogue only to fail at the end is annoying
+            common_dataset_name = parse_metadata_file(input_metadata).get("CommonDatasetName")
+            if common_dataset_name:
+                final_path = output_path(output, common_dataset_name)
+                if os.path.exists(final_path) and not overwrite:
+                    raise FileExistsError(
+                        f"{final_path} already exists. Pass overwrite=True (CLI: --overwrite) to replace it, "
+                        "or update=True / update_replace=True to add columns or metadata to it."
+                    )
             print(f"\nLoading metadata from {input_metadata} ...")
             print(f"\nLoading data from {input_data}...")
             if input_data_astro:
@@ -660,6 +682,9 @@ def main():
     parser.add_argument(
         "--update_replace", required=False, action="store_true", help="Update an existing HDF5 file with new data provided via --input_data and --input_metadata. Existing entries with the same dataset name will be replaced."
     )
+    parser.add_argument(
+        "--overwrite", required=False, action="store_true", help="Create mode: replace the output file if it already exists (default: stop with an error)."
+    )
 
     args = parser.parse_args()
     if args.read is None and args.sourcetype is None:
@@ -672,6 +697,8 @@ def main():
         parser.error("--read cannot be used together with --update or --update_replace.")
     if args.update and args.update_replace:
         parser.error("Please provide only one of --update or --update_replace.")
+    if args.overwrite and (args.read is not None or args.update or args.update_replace):
+        parser.error("--overwrite applies only to create mode.")
 
     for name, value in vars(args).items():
         print(f"{name} = {value!r}")
@@ -689,6 +716,7 @@ def main():
         update=args.update,
         update_replace=args.update_replace,
         verbose=args.verbose,
+        overwrite=args.overwrite,
     )
 
 

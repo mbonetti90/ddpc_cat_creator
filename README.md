@@ -113,7 +113,7 @@ OrbitalFrequencySourceFrame: col3[Hz]
 ```
 
 
-Additional information have to be specified into a file to be read as metadata. File has config file format, i.e. key-value structure, use `:` or `=` to link key to value in each line. Lists are separated by `;`. Example below:
+Additional information have to be specified into a file to be read as metadata. File has config file format, i.e. key-value structure, use `:` or `=` to link key to value in each line. Lists are separated by `;`; write `\;` for a semicolon that is part of a value (e.g. `References: Smith et al.\; 2020; DOI2`). Example below:
 ```
 CommonDatasetName: mojito-heavy
 Version: 0.0
@@ -129,6 +129,8 @@ SkyCoordinateSystem: Equatorial
 ```
 
 Example files are provided into the `template_files` folder.
+
+Note0: when the metadata are given as a Python dict (`write_temp_inputs`), use Python lists for lists: semicolons inside the values are escaped automatically, and a string stays a string.
 
 Note1: `CommonDatasetName` (e.g. `mojito-light`, `mojito-heavy`) is required: it is stored in the metadata and appended to the output file name.
 
@@ -161,11 +163,11 @@ usage: catalog_maker.py [-h] --sourcetype
                         {MBHB,EMRI,StellarBinaryBHBH,StellarBinaryWDWD,StellarBinaryNSNS,StellarBinaryBHNS,StellarBinaryNSWD}
                         [--input_data INPUT_DATA] [--input_header INPUT_HEADER] [--input_metadata INPUT_METADATA]
                         [--output OUTPUT] [--plot] [--randomstate RANDOMSTATE] [--verbose] [--read READ] [--update]
-                        [--update_replace]
+                        [--update_replace] [--overwrite]
 ```
 
 Action modes:
-- Create: process input data/metadata and create a new HDF5 catalog. `--output X.hdf5` writes `X_<CommonDatasetName>.hdf5` (and its README).
+- Create: process input data/metadata and create a new HDF5 catalog. `--output X.hdf5` writes `X_<CommonDatasetName>.hdf5` (and its README). If that file already exists the run stops before processing, unless `--overwrite` is given.
 - Read-only: load and print/list content of an existing HDF5 without modifying it. `--read` takes the exact file path; `--sourcetype` is optional (taken from the file).
 - Update (append): add new columns and metadata entries that are missing in an existing HDF5; existing datasets are preserved. Columns or metadata entries already present with the same values are skipped; with different values the update stops.
 - Update (replace): as append, but datasets and metadata entries with the same names are replaced.
@@ -221,6 +223,7 @@ Arguments explanation:
 - `--read`: (Optional) Read-only mode; supply the HDF5 file path as value.
 - `--update`: (Optional) Update by appending missing columns from provided input.
 - `--update_replace`: (Optional) Update and replace matching existing columns.
+- `--overwrite`: (Optional) Create mode only: replace the output file if it already exists.
 
 Rules:
 - `--read` cannot be combined with `--update` or `--update_replace`.
@@ -279,7 +282,8 @@ data, meta, astro = process_catalog(sourcetype="MBHB", read="my_catalog_mojito-h
 
 Big catalogues can be processed in chunks (one `process_catalog` call per chunk, with a different `randomstate`) and merged with
 `merge_hdf5(list_of_files, output="catalog.hdf5")`. The files are checked for consistency before merging; by default they are deleted
-after a successful merge (`delete_inputs=False` keeps them).
+after a successful merge (`delete_inputs=False` keeps them). Neither `process_catalog` (create mode) nor `merge_hdf5` replaces
+an existing file unless called with `overwrite=True`.
 
 Further examples provided in a Jupyter notebook `example_cat_maker.ipynb`.
 
@@ -328,6 +332,11 @@ Further examples provided in a Jupyter notebook `example_cat_maker.ipynb`.
       - `uniform`: Sample uniformly within a range.  
       - `cos_uniform`: θ = arccos(x), x uniform: polar angles in [0, π].  
       - `sin_uniform`: θ = arcsin(x), x uniform: latitudes in [-π/2, π/2].  
+
+- **Coalescence time** (`TimeCoalescencePeters*`, Peters 1964), when not given, is computed from the masses and
+  `OrbitalFrequencySourceFrame`, `SemiLatusRectum` (EMRI) or, for circular orbits, `GW22FrequencySourceFrame`. Without masses,
+  for circular orbits, it uses the chirp mass from `Amplitude`, `GW22FrequencySourceFrame` and `LuminosityDistance`
+  (`chirp_mass_from_amplitude`, the inverse of `evaluate_GW_amplitude`); no mass column is added. Otherwise it is NaN.
 
 ### 5. HDF5 Output Structure
 

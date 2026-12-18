@@ -287,3 +287,74 @@ def test_readme_column_specification_matches_define():
     import update_readme_schema
     with open(update_readme_schema.README, encoding="utf-8") as f:
         assert f.read() == update_readme_schema.updated_readme(), "run: python update_readme_schema.py"
+
+
+# --------------------------------------------------------------------------------------------
+# Overwrite protection, ';' in metadata, coalescence time
+# --------------------------------------------------------------------------------------------
+def test_create_does_not_overwrite_existing_catalogue():
+    path = make(bhbh_df(), "StellarBinaryBHBH", "out.hdf5", header=BHBH_MAP, randomstate=1)
+    before = binaries(path)["Declination"]
+    with pytest.raises(FileExistsError, match="overwrite=True"):
+        make(bhbh_df(), "StellarBinaryBHBH", "out.hdf5", header=BHBH_MAP, randomstate=2)
+    assert np.array_equal(binaries(path)["Declination"], before)
+    assert not os.listdir("tmp")  # temp inputs cleaned up also when refusing
+    make(bhbh_df(), "StellarBinaryBHBH", "out.hdf5", header=BHBH_MAP, randomstate=2, overwrite=True)
+    assert not np.array_equal(binaries(path)["Declination"], before)
+    with pytest.raises(ValueError, match="only to create"):
+        cm.process_catalog(sourcetype="StellarBinaryBHBH", read=path, overwrite=True)
+
+
+def test_merge_does_not_overwrite_existing_output():
+    path = make(bhbh_df(), "StellarBinaryBHBH", "bhbh.hdf5", header=BHBH_MAP)
+    shutil.copy(path, "a.hdf5")
+    shutil.copy(path, "b.hdf5")
+    open("merged.hdf5", "w").close()
+    with pytest.raises(FileExistsError):
+        cm.merge_hdf5(["a.hdf5", "b.hdf5"], "merged.hdf5", delete_inputs=False)
+    cm.merge_hdf5(["a.hdf5", "b.hdf5"], "merged.hdf5", overwrite=True)
+    assert metadata("merged.hdf5")["NumberBinaries"] == 1200
+
+
+def test_semicolons_inside_metadata_values():
+    meta = {**META, "References": ["Smith et al.; 2020", "arXiv:1234"], "Website": "a;b", "Owners": "X; Y"}
+    m = metadata(make(bhbh_df(3), "StellarBinaryBHBH", "m.hdf5", meta=meta, header=BHBH_MAP))
+    assert list(m["References"]) == ["Smith et al.; 2020", "arXiv:1234"]
+    assert m["Website"] == "a;b"
+    assert m["Owners"] == "X; Y"  # a string stays a string
+
+
+def test_metadata_file_escaped_semicolon(tmp_path):
+    p = tmp_path / "meta.txt"
+    p.write_text("Owners: A; B\nReferences: Smith et al.\\; 2020; Doe 2021\nWebsite: x\\;y\n")
+    m = func.parse_metadata_file(str(p))
+    assert m == {"Owners": ["A", "B"], "References": ["Smith et al.; 2020", "Doe 2021"], "Website": "x;y"}
+
+
+def test_coalescence_time_without_masses_from_amplitude():
+    """VGB without masses: Peters time from the chirp mass given by the amplitude; no masses invented."""
+    header = {k: v for k, v in VGB_MAP.items() if "Mass" not in k}
+    path = make(vgb_df(), "StellarBinaryWDWD", "nomass.hdf5", header=header)
+    with_masses = binaries(make(vgb_df(), "StellarBinaryWDWD", "mass.hdf5", header=VGB_MAP))
+    b = binaries(path)
+    assert "PrimaryMassSourceFrame" not in b and "SecondaryMassSourceFrame" not in b
+    t, t_ref = b["TimeCoalescencePetersSourceFrame"], with_masses["TimeCoalescencePetersSourceFrame"]
+    assert np.all(np.isfinite(t)) and np.all(t > 0)
+    # VGB amplitudes are measured, not computed from the masses: same order of magnitude only
+    assert np.all(np.abs(np.log10(t / t_ref)) < 2)
+
+
+def test_merger_time_consistent_with_frequency_derivative():
+    from astropy.table import QTable
+    t = QTable()
+    t["PrimaryMassSourceFrame"] = [0.6, 0.8] * u.Msun
+    t["SecondaryMassSourceFrame"] = [0.3, 0.7] * u.Msun
+    t["GW22FrequencySourceFrame"] = [2e-3, 5e-3] * u.Hz
+    t["LuminosityDistance"] = [1, 3] * u.kpc
+    fdot = func.GW_frequency_derivative(t)
+    expected = 3 * t["GW22FrequencySourceFrame"] / (8 * fdot)  # circular orbits
+    assert np.allclose(func.merger_time(t), expected, rtol=1e-12)
+    t["Amplitude"] = func.evaluate_GW_amplitude(t)
+    del t["PrimaryMassSourceFrame"], t["SecondaryMassSourceFrame"]
+    assert np.allclose(func.merger_time(t), expected, rtol=1e-12)
+    assert t.colnames == ["GW22FrequencySourceFrame", "LuminosityDistance", "Amplitude"]

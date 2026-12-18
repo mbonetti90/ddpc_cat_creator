@@ -736,141 +736,148 @@ def _enforce_schema_units(data: QTable, source_type: str) -> QTable:
     return data
 
 ########################################################################################################
+def _G_c() -> tuple[float, float]:
+    """G*Msun in m^3/s^2 (so that masses are in Msun) and c in m/s, from astropy or lisaconstants."""
+    if USE_ASTROPY_CONSTANTS:
+        return const.G.to("m^3/(s^2 * M_sun)").value, const.c.to("m/s").value
+    return GM_SUN_SI, C_SI
+
+
+def _peters_time(m1, m2, sma, ecc) -> np.ndarray:
+    """
+    Peters (1964) coalescence time in seconds.
+    m1, m2 in Msun, sma (semi-major axis) in m, ecc eccentricity; all arrays of the same length.
+    """
+    G, c = _G_c()
+    m1, m2, sma, ecc = (np.asarray(x, dtype=float) for x in (m1, m2, sma, ecc))
+    beta = 64./5.*G**3/c**5*m1*m2*(m1+m2)
+
+    # circular orbits: closed form
+    Tmerger = sma**4/(4.*beta)
+
+    # eccentric orbits: integral of Peters' equations
+    integrand = lambda x: (x**(29./19.)*(1.+121./304.*x**2)**(1181./2299.)/(1.-x**2)**1.5)
+    for i in np.flatnonzero(ecc != 0):
+        a_in, e_in = sma[i], ecc[i]
+        c0 = a_in*e_in**(-12./19.)*(1.-e_in**2)*(1.+121./304.*e_in**2)**(-870./2299.)
+        result = quad(integrand, 0, e_in, epsabs=1e-15, epsrel=1e-16, limit=1000)
+        Tmerger[i] = result[0]*12./19.*c0**4/beta[i]
+    return Tmerger
+
+
 def merger_time(
     data: QTable
 ) -> u.Quantity:
     """
-    Computes the coalescence time for a binary with Peters approximation.
+    Computes the coalescence time (source frame) with the Peters approximation.
+
+    The first applicable option is used:
+      1. masses + OrbitalFrequencySourceFrame (+ Eccentricity, 0 if absent);
+      2. masses + SemiLatusRectum (in units of G M/c^2) + Eccentricity;
+      3. masses + GW22FrequencySourceFrame, circular orbits (f_orb = f_22/2);
+      4. no masses, circular orbits: chirp mass from Amplitude, GW22FrequencySourceFrame and
+         LuminosityDistance (see chirp_mass_from_amplitude). No mass is added to the catalogue.
+    Otherwise the time cannot be computed and NaN is returned (with a warning).
 
     Args:
         data (QTable):  Input QTable with existing data
 
     Returns:
-        Quantity: The merger time as an Astropy quantity
+        Quantity: The merger time in seconds (NaN where it cannot be computed)
     """
+    G, c = _G_c()
+    cols = data.colnames
+    n = len(data)
+    ecc = data["Eccentricity"].to_value(u.dimensionless_unscaled) if "Eccentricity" in cols else np.zeros(n)
+    circular = bool(np.all(ecc == 0))
 
-    if USE_ASTROPY_CONSTANTS:
-        # astropy constants
-        G = const.G.to("m^3/(s^2 * "+str(data["PrimaryMassSourceFrame"].unit)+")").value
-        c = const.c.to("m/s").value
-    else:
-        # lisaconstants constants
-        G = GM_SUN_SI
-        c = C_SI
-
-    if "PrimaryMassSourceFrame" in data.colnames and data["PrimaryMassSourceFrame"].unit != u.Unit("Msun"):
-        raise ValueError("PrimaryMassSourceFrame must be in solar masses to compute merger time.")
-    if "SecondaryMassSourceFrame" in data.colnames and data["SecondaryMassSourceFrame"].unit != u.Unit("Msun"):
-        raise ValueError("SecondaryMassSourceFrame must be in solar masses to compute merger time.")
-
-    if ("PrimaryMassSourceFrame" in data.colnames 
-        and "SecondaryMassSourceFrame" in data.colnames
-        and "OrbitalFrequencySourceFrame" in data.colnames
-        ):
-
-        m1 = data["PrimaryMassSourceFrame"].value
-        m2 = data["SecondaryMassSourceFrame"].value
-        if "Eccentricity" in data.colnames:
-            ecc = data["Eccentricity"].value
+    if "PrimaryMassSourceFrame" in cols and "SecondaryMassSourceFrame" in cols:
+        m1 = data["PrimaryMassSourceFrame"].to_value(u.Msun)
+        m2 = data["SecondaryMassSourceFrame"].to_value(u.Msun)
+        if "OrbitalFrequencySourceFrame" in cols:
+            f_orb = data["OrbitalFrequencySourceFrame"].to_value(u.Hz)
+            sma = (G*(m1+m2)/(2*np.pi*f_orb)**2)**(1/3)
+        elif "SemiLatusRectum" in cols:
+            p = data["SemiLatusRectum"].to_value(u.dimensionless_unscaled) * G*(m1+m2)/c**2
+            sma = p/(1-ecc**2)
+        elif "GW22FrequencySourceFrame" in cols and circular:
+            f_orb = data["GW22FrequencySourceFrame"].to_value(u.Hz)/2
+            sma = (G*(m1+m2)/(2*np.pi*f_orb)**2)**(1/3)
         else:
-            ecc = np.zeros(len(m1))
-        sma = (G*(m1+m2)/(2*np.pi*data["OrbitalFrequencySourceFrame"].value)**2)**(1/3)
-    elif ("PrimaryMassSourceFrame" in data.colnames 
-          and "GW22FrequencySourceFrame" in data.colnames 
-          and "OrbitalFrequencySourceFrame" not in data.colnames
-          and "Eccentricity" not in data.colnames
-          ):
-        m1 = data["PrimaryMassSourceFrame"].value
-        m2 = data["SecondaryMassSourceFrame"].value
-        ecc = np.zeros(len(m1))
-        sma = (G*(m1+m2)/(2*np.pi*data["GW22FrequencySourceFrame"].value/2)**2)**(1/3)
-    elif ("PrimaryMassSourceFrame" in data.colnames 
-          and "SemiLatusRectum" in data.colnames 
-          and "Eccentricity" in data.colnames
-          ):
-        m1 = data["PrimaryMassSourceFrame"].value
-        m2 = data["SecondaryMassSourceFrame"].value
-        p = data["SemiLatusRectum"].value * G*(m1+m2)/c**2
-        ecc = data["Eccentricity"].value
-        sma = p/(1-ecc**2)
-    elif( "Amplitude" in data.colnames 
-         and "InclinationAngle" in data.colnames 
-         and "GW22FrequencySourceFrame" in data.colnames 
-         and "PrimaryMassSourceFrame" not in data.colnames 
-         and "SecondaryMassSourceFrame" not in data.colnames
-         and "Eccentricity" not in data.colnames
-         ):
-        m1,m2 = estimate_totalmass_from_strain(data)
-        data["PrimaryMassSourceFrame"] = m1
-        data["SecondaryMassSourceFrame"] = m2
-        sma = (G*(m1+m2)/(2*np.pi*data["GW22FrequencySourceFrame"].value/2)**2)**(1/3)
-        ecc = np.zeros(len(m1))
-    else:
-        warnings.warn("Cannot compute coalescence time (masses or orbital frequency missing). Set it to NaN.")
-        return np.full(len(data), np.nan)*u.Unit("s")
+            warnings.warn("Cannot compute coalescence time: OrbitalFrequencySourceFrame or SemiLatusRectum "
+                          "missing (GW22FrequencySourceFrame is enough only for circular orbits). Set it to NaN.")
+            return np.full(n, np.nan)*u.Unit("s")
+        return _peters_time(m1, m2, sma, ecc)*u.Unit("s")
 
-    Tmerger = np.zeros(len(m1))
-    for i,(m1_in,m2_in,a_in,e_in) in enumerate(zip(m1,m2,sma,ecc)):
-        beta = 64./5.*G**3/c**5*m1_in*m2_in*(m1_in+m2_in)
-        
-        if e_in == 0:
-            Tmerger[i] = a_in**4/(4.*beta)
-        else:
-            c0 = a_in*e_in**(-12./19.)*(1.-e_in**2)*(1.+121./304.*e_in**2)**(-870./2299.)
-            integrand = lambda x: ( x**(29./19.)*(1.+121./304.*x**2)**(1181./2299.)/(1.-x**2)**1.5 )
-            result = quad(integrand, 0, e_in, epsabs=1e-15, epsrel=1e-16, limit=1000)
+    if circular and all(col in cols for col in ("Amplitude", "GW22FrequencySourceFrame", "LuminosityDistance")):
+        if VERBOSE:
+            print("Masses missing: coalescence time from the chirp mass estimated from Amplitude.")
+        m_c = chirp_mass_from_amplitude(data).to_value(u.Msun)
+        f_gw = data["GW22FrequencySourceFrame"].to_value(u.Hz)
+        # circular orbit: T = 5/256 (G Mc/c^3)^(-5/3) (pi f_gw)^(-8/3)
+        Tmerger = 5./256.*(G*m_c/c**3)**(-5/3)*(np.pi*f_gw)**(-8/3)
+        return Tmerger*u.Unit("s")
 
-            Tmerger[i] = result[0]*12./19.*c0**4/beta
-
-    return Tmerger*u.Unit("s")
+    warnings.warn("Cannot compute coalescence time (masses or orbital frequency missing). Set it to NaN.")
+    return np.full(n, np.nan)*u.Unit("s")
 
 ########################################################################################################
+def chirp_mass_from_amplitude(
+    data: QTable,
+    distance: u.Quantity = None
+) -> u.Quantity:
+    """
+    Chirp mass from the GW amplitude, inverting evaluate_GW_amplitude (same convention):
+        h = 2 (G Mc)^(5/3) (pi f_gw)^(2/3) / (c^4 d)
+
+    Parameters:
+        data (QTable): needs Amplitude and GW22FrequencySourceFrame, and LuminosityDistance unless
+                       distance is given
+        distance (Quantity): distance to use instead of the LuminosityDistance column (optional)
+
+    Returns:
+        Quantity: chirp mass in solar masses
+    """
+    G, c = _G_c()
+    if distance is None:
+        if "LuminosityDistance" not in data.colnames:
+            raise ValueError("LuminosityDistance column missing: provide the distance.")
+        distance = data["LuminosityDistance"]
+    if not isinstance(distance, u.Quantity):
+        raise ValueError("distance must have astropy units (e.g., u.kpc)")
+
+    h = data["Amplitude"].to_value(u.dimensionless_unscaled)
+    f_gw = data["GW22FrequencySourceFrame"].to_value(u.Hz)
+    dist = distance.to_value(u.m)
+
+    prefactor = 2 * np.pi**(2/3) * G**(5/3) / c**4
+    m_c = (h * dist / (prefactor * f_gw**(2/3)))**(3/5)
+    return m_c*u.Msun
+
+
 def estimate_totalmass_from_strain(
     data: QTable, 
     distance=8*u.kpc
 ) -> tuple[u.Quantity, u.Quantity]:
     """
-    Estimate the masses (assuming equal masses) of a binary system from GW strain amplitude and frequency,
-    assuming a fixed distance (default 8 kpc). Used for non-chirping sources like WD binaries.
+    Estimate the masses of a binary from the GW amplitude and frequency, assuming EQUAL masses
+    (the amplitude only constrains the chirp mass). Uses the LuminosityDistance column if present,
+    otherwise the given distance (default 8 kpc). Not used by the pipeline: masses are never invented.
 
     Parameters:
         data (QTable):  Input QTable with existing data
-        distance (Quantity): Assumed distance to the source (default: 8 kpc)
+        distance (Quantity): distance used when the LuminosityDistance column is missing
 
     Returns:
         Quantity: primary and secondary masses in solar masses
     """
+    if "LuminosityDistance" in data.colnames:
+        distance = None
+    m_c = chirp_mass_from_amplitude(data, distance)
 
-    if USE_ASTROPY_CONSTANTS:
-        # astropy constants
-        G = const.G.to("m^3/(s^2 * M_sun)").value
-        c = const.c.to("m/s").value
-    else:
-        # lisaconstants constants
-        G = GM_SUN_SI
-        c = C_SI
-
-    # Check units
-    if not isinstance(distance, u.Quantity):
-        raise ValueError("distance must have astropy units (e.g., u.kpc)")
-
-    f_gw = data["GW22FrequencySourceFrame"].to("Hz").value
-    h = data["Amplitude"].to("1").value
-    inc = data["InclinationAngle"].to("rad").value
-    distance = data["LuminosityDistance"].to("m").value
-
-    # Pre-factor
-    p_inc = ((1+np.cos(inc)**2)/2)**2 + np.cos(inc)**2
-    const = (2**0.5*np.pi**(1/6) * G**(5/3) * f_gw**(2/3) * p_inc**0.5 / c**4)
-
-    # Solve for chirp mass
-    m_c = ((h * distance) / const)**(3/5)
-
-    # assuming q = 1
+    # q = 1: Mc = m / 2^(1/5)
     m1 = m_c*2**(1/5)
-    m2 = m1
-
-    return m1.to(u.Msun), m2.to(u.Msun)
+    return m1, m1.copy()
 
 ########################################################################################################
 def evaluate_GW_amplitude(
@@ -888,27 +895,18 @@ def evaluate_GW_amplitude(
     Returns:
         Quantity: GW amplitude as an Astropy quantity
     """
-    if USE_ASTROPY_CONSTANTS:
-        # astropy constants
-        G = const.G.to("m^3/(s^2 * M_sun)").value
-        c = const.c.to("m/s").value
-    else:
-        # lisaconstants constants
-        G = GM_SUN_SI
-        c = C_SI
+    G, c = _G_c()
 
     m1 = data["PrimaryMassSourceFrame"].to(u.Msun).value
     m2 = data["SecondaryMassSourceFrame"].to(u.Msun).value
     f_gw = data["GW22FrequencySourceFrame"].to("Hz").value
     distance = data["LuminosityDistance"].to("m").value
 
-    # Pre-factor
-    #p_inc = ((1+np.cos(inc)**2)/2)**2 + np.cos(inc)**2
-    const = (2 * np.pi**(2/3) * G**(5/3) / c**4)
+    prefactor = (2 * np.pi**(2/3) * G**(5/3) / c**4)
 
     # Compute chirp mass and amplitude
     m_c = (m1*m2)**(3/5)/(m1+m2)**(1/5)
-    h = const * m_c**(5/3) * f_gw**(2/3) / distance
+    h = prefactor * m_c**(5/3) * f_gw**(2/3) / distance
 
     return h*u.Unit("")
 
@@ -921,25 +919,17 @@ def GW_frequency_derivative(
     Returns:
         Quantity: Time derivative of the GW frequency as an Astropy quantity
     """
-    if USE_ASTROPY_CONSTANTS:
-        # astropy constants
-        G = const.G.to("m^3/(s^2 * M_sun)").value
-        c = const.c.to("m/s").value
-    else:
-        # lisaconstants constants
-        G = GM_SUN_SI
-        c = C_SI
+    G, c = _G_c()
 
     m1 = data["PrimaryMassSourceFrame"].to(u.Msun).value
     m2 = data["SecondaryMassSourceFrame"].to(u.Msun).value
     f_gw = data["GW22FrequencySourceFrame"].to("Hz").value
 
-    # Pre-factor
-    const = (96/5 * np.pi**(8/3) * G**(5/3) / c**5)
+    prefactor = (96/5 * np.pi**(8/3) * G**(5/3) / c**5)
 
     # Compute chirp mass and frequency derivative
     m_c = (m1*m2)**(3/5)/(m1+m2)**(1/5)
-    dfdt = const * m_c**(5/3) * f_gw**(11/3)
+    dfdt = prefactor * m_c**(5/3) * f_gw**(11/3)
 
     return dfdt*u.Unit("Hz/s")
 
@@ -1870,7 +1860,8 @@ def parse_metadata_file(
     or
     Key = Value
     Lines starting with '#' are treated as comments and ignored (except inside Description).
-    Values containing ';' are split into lists (e.g. 'Owners: Person1; Person2').
+    Values containing ';' are split into lists (e.g. 'Owners: Person1; Person2'); write '\\;' for a
+    semicolon that is part of a value (e.g. 'References: Smith et al.\\; 2020').
     The Description can span multiple lines: enclose it in triple double quotes
     (Description: \"\"\"...\"\"\"), recommended, or in single double quotes (Description: "...", the
     description then ends at the first line ending with a double quote). Inside the Description,
@@ -1929,11 +1920,9 @@ def parse_metadata_file(
                             closing = delimiter
                         continue
 
-                # Convert to list if value contains semicolons
-                if ';' in value and key != 'Description':
-                    metadata[key] = [v.strip() for v in value.split(';')]
-                else:
-                    metadata[key] = value
+                # ';' separates list items; '\;' is a literal semicolon
+                items = [v.strip().replace('\\;', ';') for v in re.split(r'(?<!\\);', value)]
+                metadata[key] = items if len(items) > 1 else items[0]
             else:
                 warnings.warn(f"Invalid line format: '{line}'")
 

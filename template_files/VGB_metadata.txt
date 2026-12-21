@@ -18,3 +18,5 @@ The sample includes 5 types of binaries:
 "
 Waveform: XXX
 SkyCoordinateSystem: Equatorial
+# HubbleFlow: yes = cosmological sources (Redshift > 0); no = local sources, e.g. Milky Way, LMC, Andromeda (Redshift = 0)
+HubbleFlow: no

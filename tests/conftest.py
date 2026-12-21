@@ -33,6 +33,7 @@ META = {
     "Description": "desc",
     "Waveform": "W",
     "SkyCoordinateSystem": "Equatorial",
+    "HubbleFlow": "yes",
 }
 
 BHBH_MAP = {
@@ -77,6 +78,8 @@ def vgb_df():
 
 def make(df, sourcetype, output, meta=META, header=None, **kwargs):
     """Run the create pipeline from in-memory inputs; return the path of the written file."""
+    if meta is META and sourcetype == "StellarBinaryWDWD":
+        meta = {**META, "HubbleFlow": "no"}  # galactic WD-WD
     data_path, meta_path, header_path, _ = cm.write_temp_inputs(df, meta, header)
     cm.process_catalog(
         sourcetype=sourcetype,

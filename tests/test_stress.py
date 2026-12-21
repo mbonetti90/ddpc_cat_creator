@@ -24,7 +24,7 @@ from astropy.cosmology import Planck15
 import catalog_maker as cm
 import define as d
 import func
-from truth import (has_components, make_truth, peters_circular, peters_eccentric_approx, schema, spin_bodies,
+from truth import (has_components, is_local, make_truth, peters_circular, peters_eccentric_approx, schema, spin_bodies,
                    to_qtable)
 
 func.set_verbose(False)
@@ -47,8 +47,11 @@ ALT_UNITS = {
 }
 
 
-def run(source_type, columns, system="Equatorial", seed=0):
-    meta = {"CommonDatasetName": "t", "SkyCoordinateSystem": system}
+def run(source_type, columns, system="Equatorial", seed=0, hubble=None):
+    """Validate; HubbleFlow follows the reference population (local: no) unless given."""
+    if hubble is None:
+        hubble = "no" if is_local(source_type) else "yes"
+    meta = {"CommonDatasetName": "t", "SkyCoordinateSystem": system, "HubbleFlow": hubble}
     with warnings.catch_warnings():
         warnings.simplefilter("ignore")
         out, _ = func.validate_and_complete_data(to_qtable(dict(columns)), meta, source_type,
@@ -129,11 +132,12 @@ def check_invariants(out, source_type, system):
     assert all(c in cols for c in keep), f"{keep} missing"
     assert not any(c in cols for c in drop + GAL), f"{drop + GAL} in output"
     # cosmology
-    if source_type == "StellarBinaryWDWD":
+    if is_local(source_type):  # HubbleFlow = no
         assert np.all(V["Redshift"] == 0)
-    if "LuminosityDistance" in V:  # local sources: z = 0 up to the distance of z = COSMOLOGY_ATOL_Z
+    elif "LuminosityDistance" in V:
+        assert np.all(V["Redshift"] > 0)
         close(V["LuminosityDistance"], Planck15.luminosity_distance(V["Redshift"]).to_value(u.Mpc), "z-dL",
-              rtol=d.COSMOLOGY_RTOL, atol=Planck15.luminosity_distance(d.COSMOLOGY_ATOL_Z).to_value(u.Mpc))
+              rtol=d.COSMOLOGY_RTOL)
     # Peters
     if "OrbitalFrequencySourceFrame" in V and "PrimaryMassSourceFrame" in V:
         m1, m2 = V["PrimaryMassSourceFrame"], V["SecondaryMassSourceFrame"]
@@ -160,12 +164,9 @@ def build_input(truth, source_type, rng, eccentric, spin_mode):
     take = lambda *cs: inp.update({c: truth[c] for c in cs if c in truth})
 
     # distance
-    local = bool(np.all(truth["Redshift"].value == 0))  # galactic source: Redshift = 0 must be given (or WD-WD default)
-    if local and source_type != "StellarBinaryWDWD":
-        dist_opts = ["both"]
-    else:
-        dist_opts = ["dL", "both"] + (["z"] if not local else []) + (["gal"] if has(*GAL) else []) \
-            + (["none"] if "LuminosityDistance" not in d.COLUMNS[source_type]["REQUIRED_COLUMNS"] else [])
+    local = is_local(source_type)  # HubbleFlow = no: Redshift = 0 given or not, distance never from the redshift
+    dist_opts = ["dL", "both"] + (["z"] if not local else []) + (["gal"] if has(*GAL) else []) \
+        + (["none"] if "LuminosityDistance" not in d.COLUMNS[source_type]["REQUIRED_COLUMNS"] else [])
     dist = pick(dist_opts)
     if dist in ("dL", "both"):
         take("LuminosityDistance")
@@ -173,9 +174,7 @@ def build_input(truth, source_type, rng, eccentric, spin_mode):
         take("Redshift")
     if dist == "none":
         free |= {"LuminosityDistance", "Amplitude"}
-    has_z = dist != "none" or source_type == "StellarBinaryWDWD"
-    if local and dist == "both" and rng.random() < 0.5:
-        take(*GAL)  # galactocentric position of a galactic source, together with Redshift = 0
+    has_z = dist != "none" or local
 
     # masses
     mass_opts = ["src", "src_ssb", "all"] + (["ssb", "mix"] if has_z else []) \
@@ -471,15 +470,15 @@ def test_mixed_circular_and_eccentric_rows():
 
 
 def test_local_sources_redshift_zero():
-    """Galactic sources: Redshift = 0 with a non-zero distance; no frame change of frequencies and masses."""
+    """HubbleFlow = no: Redshift = 0 with a non-zero distance; no frame change of frequencies and masses."""
     t = make_truth("StellarBinaryNSWD", n=20, seed=21, eccentric=True)
     inp = {c: t[c] for c in d.COLUMNS["StellarBinaryNSWD"]["REQUIRED_COLUMNS"]}
-    inp.update(Redshift=t["Redshift"], Eccentricity=t["Eccentricity"], **{c: t[c] for c in GAL})
+    inp.update(Eccentricity=t["Eccentricity"], OrbitalFrequencySSBFrame=t["OrbitalFrequencySSBFrame"],
+               **{c: t[c] for c in GAL})
     inp["LuminosityDistance"] = inp["LuminosityDistance"].to(u.kpc)
     with warnings.catch_warnings():
-        warnings.simplefilter("error")  # no warning about the redshift
-        warnings.filterwarnings("ignore", message="(?!Redshift)")
-        out = run("StellarBinaryNSWD", inp)
+        warnings.filterwarnings("error", message=".*HubbleFlow")  # no warning about the flag
+        out = run("StellarBinaryNSWD", inp, hubble="no")
     assert np.all(out["Redshift"].value == 0)
     np.testing.assert_allclose(out["LuminosityDistance"].value, t["LuminosityDistance"].value, rtol=1e-12)
     for a, b in (("OrbitalFrequencySSBFrame", "OrbitalFrequencySourceFrame"),
@@ -488,22 +487,54 @@ def test_local_sources_redshift_zero():
     check_invariants(out, "StellarBinaryNSWD", "Equatorial")
 
 
-def test_local_source_without_redshift_warns():
-    t = make_truth("StellarBinaryNSWD", n=5, seed=22)
-    inp = {c: t[c] for c in d.COLUMNS["StellarBinaryNSWD"]["REQUIRED_COLUMNS"]}
+@pytest.mark.parametrize("value,expected", [("yes", "yes"), ("Yes", "yes"), ("TRUE", "yes"), (True, "yes"),
+                                            ("no", "no"), (" False ", "no"), (False, "no"), (np.bool_(False), "no")])
+def test_hubble_flow_values(value, expected):
+    st = "StellarBinaryBHBH" if expected == "yes" else "StellarBinaryNSWD"
+    t, inp = base_input(st)
+    meta = {"CommonDatasetName": "t", "SkyCoordinateSystem": "Equatorial", "HubbleFlow": value}
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        _, meta = func.validate_and_complete_data(to_qtable(inp), meta, st, rng=np.random.RandomState(0))
+    assert meta["HubbleFlow"] == expected
+
+
+@pytest.mark.parametrize("meta_value,match", [(None, "'HubbleFlow' is required"), ("maybe", "yes/true or no/false"),
+                                              ("1", "yes/true or no/false")])
+def test_hubble_flow_missing_or_invalid(meta_value, match):
+    t, inp = base_input()
     meta = {"CommonDatasetName": "t", "SkyCoordinateSystem": "Equatorial"}
-    with pytest.warns(UserWarning, match="give Redshift = 0"):
-        out, _ = func.validate_and_complete_data(to_qtable(inp), meta, "StellarBinaryNSWD",
-                                                 rng=np.random.RandomState(0))
+    if meta_value is not None:
+        meta["HubbleFlow"] = meta_value
+    with pytest.raises(ValueError, match=match):
+        func.validate_and_complete_data(to_qtable(inp), meta, "StellarBinaryBHBH", rng=np.random.RandomState(0))
+
+
+def test_hubble_flow_inconsistent_redshift_raises():
+    t, inp = base_input("StellarBinaryBHBH")  # cosmological truth
+    with pytest.raises(ValueError, match="HubbleFlow = no .* Redshift is not 0"):
+        run("StellarBinaryBHBH", {**inp, "Redshift": t["Redshift"]}, hubble="no")
+    with pytest.raises(ValueError, match="HubbleFlow = yes .* Redshift = 0"):
+        run("StellarBinaryBHBH", {**inp, "Redshift": 0 * t["Redshift"]}, hubble="yes")
+    t, inp = base_input("MBHB")  # distance required: not derivable from Redshift without the Hubble flow
+    inp = {k: v for k, v in inp.items() if k != "LuminosityDistance"}
+    with pytest.raises(ValueError, match="Missing required columns.*LuminosityDistance"):
+        run("MBHB", {**inp, "Redshift": 0 * t["Redshift"]}, hubble="no")
+
+
+def test_hubble_flow_distance_warnings():
+    def validate(st, inp, hubble):
+        meta = {"CommonDatasetName": "t", "SkyCoordinateSystem": "Equatorial", "HubbleFlow": hubble}
+        return func.validate_and_complete_data(to_qtable(inp), meta, st, rng=np.random.RandomState(0))[0]
+
+    t, inp = base_input("StellarBinaryNSWD")  # galactic distances
+    with pytest.warns(UserWarning, match="HubbleFlow = yes .* closer than"):
+        out = validate("StellarBinaryNSWD", inp, "yes")
     assert np.all(out["Redshift"].value > 0) and np.all(out["Redshift"].value < 1e-5)  # Planck15, as asked
-
-
-def test_redshift_zero_far_away_raises():
-    t, inp = base_input("StellarBinaryBHBH")
-    inp["Redshift"] = np.zeros(10) * u.one  # sources at tens of Mpc or more
-    inp["LuminosityDistance"] = np.full(10, 50.0) * u.Mpc
-    with pytest.raises(ValueError, match="distance and redshift"):
-        run("StellarBinaryBHBH", inp)
+    t, inp = base_input("StellarBinaryBHBH")  # tens of Mpc and more
+    with pytest.warns(UserWarning, match="HubbleFlow = no .* farther than"):
+        out = validate("StellarBinaryBHBH", inp, "no")
+    assert np.all(out["Redshift"].value == 0)
 
 
 # ---------------------------------------------------------------------------------------------------------
@@ -741,7 +772,8 @@ def test_validation_does_not_depend_on_global_random_state():
 # end-to-end I/O
 # ---------------------------------------------------------------------------------------------------------
 META = {"CommonDatasetName": "stress", "Version": "1", "Owners": ["A"], "Contributors": "B", "Emails": "e",
-        "References": "r", "Website": "w", "Description": "d", "Waveform": "W", "SkyCoordinateSystem": "Ecliptic"}
+        "References": "r", "Website": "w", "Description": "d", "Waveform": "W", "SkyCoordinateSystem": "Ecliptic",
+        "HubbleFlow": "yes"}
 
 
 def truth_dataframe(truth, cols, units):
@@ -858,6 +890,42 @@ def test_update_adds_a_column_and_checks_it():
                        output="up_stress.hdf5", update=True)
     b, _ = read_binaries("up_stress.hdf5")
     np.testing.assert_allclose(b["EstimatedSNR"], t["EstimatedSNR"].value)
+
+
+def test_hubble_flow_in_file_update_and_merge():
+    t = make_truth("StellarBinaryBHBH", n=10, seed=16)
+    cols = ["PrimaryMassSourceFrame", "SecondaryMassSourceFrame", "PrimarySpinParameter", "SecondarySpinParameter",
+            "OrbitalFrequencySourceFrame", "LuminosityDistance"]
+    df, header = truth_dataframe(t, cols, {})
+    paths = cm.write_temp_inputs(df, {**META, "HubbleFlow": "True"}, header)
+    cm.process_catalog(sourcetype="StellarBinaryBHBH", input_data=paths[0], input_metadata=paths[1],
+                       input_header=paths[2], output="hf.hdf5")
+    with h5py.File("hf_stress.hdf5", "r") as f:
+        assert f["Metadata"].attrs["HubbleFlow"] == "yes"
+    # an update cannot change the flag (derived columns depend on it); the same value written differently is fine
+    snr = pd.DataFrame({"snr": t["EstimatedSNR"].value})
+    for value, ok in (("true", True), ("no", False)):
+        p = cm.write_temp_inputs(snr, {**META, "HubbleFlow": value}, {"EstimatedSNR": "snr[]"})
+        kwargs = dict(sourcetype="StellarBinaryBHBH", input_data=p[0], input_metadata=p[1], input_header=p[2],
+                      output="hf_stress.hdf5", update_replace=True)
+        if ok:
+            cm.process_catalog(**kwargs)
+        else:
+            with pytest.raises(ValueError, match="HubbleFlow"):
+                cm.process_catalog(**kwargs)
+    # adding the flag to an older catalogue without it: it must describe the Redshift column
+    with h5py.File("hf_stress.hdf5", "a") as f:
+        del f["Metadata"].attrs["HubbleFlow"]
+    with pytest.raises(ValueError, match="does not describe"):
+        func.read_or_update_hdf5("hf_stress.hdf5", "StellarBinaryBHBH", new_metadata={"HubbleFlow": "no"})
+    func.read_or_update_hdf5("hf_stress.hdf5", "StellarBinaryBHBH", new_metadata={"HubbleFlow": "yes"})
+    # files with a different flag cannot be merged
+    import shutil
+    shutil.copy("hf_stress.hdf5", "other.hdf5")
+    with h5py.File("other.hdf5", "a") as f:
+        f["Metadata"].attrs["HubbleFlow"] = "no"
+    with pytest.raises(ValueError, match="HubbleFlow"):
+        cm.merge_hdf5(["hf_stress.hdf5", "other.hdf5"], "m.hdf5", delete_inputs=False)
 
 
 def test_cli_create(tmp_path):

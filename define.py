@@ -26,6 +26,7 @@ METADATA = [
     'Website',
     'Waveform',
     'SkyCoordinateSystem',
+    'HubbleFlow',
     'Description',
     'NumberBinaries',
     'LISA_EPOCH_TCB',
@@ -433,7 +434,21 @@ TEXT_COLUMNS = {"ID", "PopulationFlag"}
 CONSISTENCY_RTOL = 1e-5        # relative tolerance
 SPIN_ATOL = 1e-5               # absolute tolerance on spin magnitudes and components
 ANGLE_ATOL = 1e-5              # rad: sky positions given in two systems, phases of circular orbits
-# Redshift and LuminosityDistance given together are compared with the Planck15 cosmology; the tolerance is
-# loose so that catalogues built with a slightly different cosmology are accepted:
-COSMOLOGY_RTOL = 5e-2          # on the luminosity distance
-COSMOLOGY_ATOL_Z = 1e-3        # absolute, for (almost) local sources such as galactic binaries with z = 0
+# Redshift and LuminosityDistance given together (HubbleFlow = yes) are compared with the Planck15 cosmology;
+# the tolerance is loose so that catalogues built with another cosmology are accepted (e.g. H0 = 67 vs 73 km/s/Mpc
+# changes the distance by 9%), while gross errors (swapped columns, Gpc vs Mpc, wrong redshift) are caught:
+COSMOLOGY_RTOL = 1e-1          # on the luminosity distance
+
+# Metadata 'HubbleFlow' (required): are the sources of the catalogue carried by the expansion of the Universe?
+#   yes / true  -> cosmological sources (e.g. MBHB, EMRI, extragalactic stellar-mass binaries):
+#                  Redshift > 0 (given, or from LuminosityDistance with Planck15). Source-frame and SSB-frame
+#                  quantities differ by powers of (1 + Redshift): f_SSB = f_src / (1+z), m_SSB = m_src (1+z),
+#                  t_SSB = t_src (1+z).
+#   no / false  -> local sources, not in the Hubble flow (Milky Way, LMC, Andromeda, Local Group): no cosmological
+#                  redshift, Redshift = 0 (written by the code if not given), source frame = SSB frame;
+#                  LuminosityDistance is the actual distance and is never converted from/to a redshift.
+# The value is stored as 'yes' or 'no'.
+HUBBLE_FLOW_VALUES = {"yes": True, "true": True, "no": False, "false": False}
+# Sanity threshold (Mpc): a warning is given for local sources farther than this, and for cosmological
+# sources closer than this (e.g. a galactic catalogue with HubbleFlow = yes).
+LOCAL_DISTANCE_MPC = 5.0

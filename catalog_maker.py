@@ -399,7 +399,7 @@ def merge_hdf5(files, output, data_groups=("Binaries", "Astro"), delete_inputs=T
         with h5py.File(fname, "r") as f:
             groups = {g: sorted(f[g].keys()) for g in data_groups if g in f and len(f[g].keys()) > 0}
             rows = {g: {f[g][k].shape[0] for k in f[g].keys()} for g in groups}
-            meta = {k: f["Metadata"].attrs.get(k) for k in ("SourceType", "CommonDatasetName")}
+            meta = {k: f["Metadata"].attrs.get(k) for k in ("SourceType", "CommonDatasetName", "HubbleFlow")}
         for g, r in rows.items():
             if len(r) != 1:
                 raise ValueError(f"{fname}: datasets in group '{g}' have different lengths {sorted(r)}.")

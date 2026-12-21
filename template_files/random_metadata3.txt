@@ -8,3 +8,5 @@ Website: www.random.com
 Description: "Info about content, please provide information. Put this field into **double quotes**, since it can span multiple lines."
 Waveform: XXX
 SkyCoordinateSystem: Equatorial
+# HubbleFlow: yes = cosmological sources (Redshift > 0); no = local sources, e.g. Milky Way, LMC, Andromeda (Redshift = 0)
+HubbleFlow: yes

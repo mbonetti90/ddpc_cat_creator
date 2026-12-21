@@ -31,6 +31,11 @@ POPULATION = {
 }
 
 
+def is_local(source_type):
+    """Reference population in the Milky Way (HubbleFlow = no, Redshift = 0)."""
+    return POPULATION[source_type]["z"] is None
+
+
 def schema(source_type):
     return {**d.COLUMNS[source_type]["REQUIRED_COLUMNS"], **d.COLUMNS[source_type]["OPTIONAL_COLUMNS"]}
 

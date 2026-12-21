@@ -126,6 +126,8 @@ Description: """Info about content, please provide information.
 It can span multiple lines, contain "quotes", empty lines and markdown."""
 Waveform: XXX
 SkyCoordinateSystem: Equatorial
+# yes: cosmological sources (Redshift > 0); no: local sources, e.g. Milky Way, LMC, Andromeda (Redshift = 0)
+HubbleFlow: yes
 ```
 
 Example files are provided into the `template_files` folder.
@@ -138,6 +140,18 @@ Note2: the `Description` field can span multiple lines if it is enclosed in trip
 Enclosing it in single double quotes `"..."` still works, but then the description ends at the first line ending with `"`.
 
 Note3: `SkyCoordinateSystem` must be `Equatorial` or `Ecliptic`. `NumberBinaries`, `SourceType`, `DateCreation` and `LISA_EPOCH_TCB` are filled in by the code.
+
+Note3b: `HubbleFlow` is required. It says whether the sources are carried by the expansion of the Universe:
+- `yes` (or `true`): **cosmological sources** (MBHB, EMRI, extragalactic stellar-mass binaries). `Redshift` must be > 0
+  (given, or computed from `LuminosityDistance` with Planck15), and source-frame and SSB-frame quantities differ by
+  the cosmological redshift: f_SSB = f_src/(1+z), m_SSB = m_src (1+z), t_SSB = t_src (1+z).
+- `no` (or `false`): **local sources** (Milky Way, LMC, Andromeda, Local Group). There is no cosmological redshift:
+  `Redshift` is 0 (written by the code if not given; any other value is an error), the source frame is the SSB frame,
+  and `LuminosityDistance` is the actual distance, never converted from or to a redshift.
+
+The value is case-insensitive (a Python bool also works) and is stored as `yes`/`no`. A warning is given for local
+sources farther than `define.LOCAL_DISTANCE_MPC` = 5 Mpc and for cosmological sources closer than that. `HubbleFlow`
+cannot be changed by an update (the derived columns depend on it), and files with different values cannot be merged.
 
 Note4: in case of a input csv file, the delimiter is automatically guessed from the context. To avoid issue you might want to stick to common delimiters, like space, tab or comma.
 
@@ -254,7 +268,8 @@ metadata = {
     'Description': """Description of your catalog, use docstring to span multiple lines.
     This can include detailed information about the catalog's contents, structure, and any other relevant details.""",
     'Waveform': 'YourWaveformModel',
-    'SkyCoordinateSystem': 'Equatorial'
+    'SkyCoordinateSystem': 'Equatorial',
+    'HubbleFlow': 'yes',  # cosmological sources; 'no' for local sources (Milky Way, LMC, Andromeda)
 }
 
 # Optional: header mapping if your column names differ from standard
@@ -357,16 +372,15 @@ and a row. Nothing is silently corrected.
   (f_src = f_SSB (1+z), fdot_src = fdot_SSB (1+z)², m_SSB = m_src (1+z), t_SSB = t_src (1+z)); for circular orbits
   (`Eccentricity` = 0 or absent) f_GW22 = 2 f_orb and fdot_GW22 = 2 fdot_orb; `ChirpMassSSBFrame`, `TotalMassSSBFrame`,
   `MassRatio` = m2/m1 and `MassRatioBig` = m1/m2 vs the component masses; `LuminosityDistance` vs `Redshift`
-  (Planck15, loose tolerance `COSMOLOGY_RTOL` = 5% to allow other cosmologies); `LuminosityDistance` vs the
+  (`HubbleFlow` = yes; Planck15, loose tolerance `COSMOLOGY_RTOL` = 10% to allow other cosmologies); `LuminosityDistance` vs the
   galactocentric distance; sky positions given in several systems (`ANGLE_ATOL` = 1e-5 rad); spins (below).
   `Amplitude` and the frequency derivatives are *not* checked against the masses (e.g. interacting WD-WD).
-- **Distances and local sources**: sources in the Milky Way or in the Local Group have no cosmological redshift:
-  give `Redshift` = 0 together with their (non-zero) `LuminosityDistance`. `Redshift` = 0 is accepted for distances up
-  to Planck15 d_L(z = `COSMOLOGY_ATOL_Z` = 1e-3) ≈ 4.4 Mpc; frequencies, masses and times are then the same in
-  the source and SSB frames. Without a `Redshift` column, z = 0 is set for `StellarBinaryWDWD`; for the other types
-  z is obtained from `LuminosityDistance` (Planck15, for distances between 4.4e-7 Mpc and 1.3e6 Mpc, i.e. z from 1e-10
-  to 100; an error outside this range), with a warning for distances below 4.4 Mpc that recommends `Redshift` = 0
-  (e.g. galactic NS-WD).
+- **Distances and redshift** follow the metadata `HubbleFlow` (Note3b above):
+  - `no` (local sources): `Redshift` = 0, `LuminosityDistance` (or `GalactocentricX/Y/Z`) gives the distance, which
+    is required where `define.py` requires it (it cannot come from the redshift);
+  - `yes` (cosmological sources): `Redshift` > 0; a missing redshift is obtained from `LuminosityDistance` (Planck15,
+    for distances between 4.4e-7 Mpc and 1.3e6 Mpc, i.e. z from 1e-10 to 100; an error outside this range), a missing
+    distance from `Redshift`.
 - **Spins** can be given as the magnitude `SpinParameter` (with or without `PolarAngle...Spin`,
   `AzimuthalAngle...Spin`), as the three components `SpinCompX/Y/Z`, or as `SpinCompZ` only (aligned spins).
   The output has **both** representations (magnitude + angles, and the components where `define.py` has them):

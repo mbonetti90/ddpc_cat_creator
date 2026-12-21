@@ -439,19 +439,42 @@ def _spin_bodies(source_type: str) -> list:
     return [b for b in ("Primary", "Secondary") if f"{b}SpinParameter" in _schema(source_type)]
 
 
-def _check_required(data: QTable, source_type: str) -> None:
+def hubble_flow(value) -> bool:
+    """
+    Value of the metadata 'HubbleFlow' as a bool: 'yes'/'true' (any case) or True -> True (cosmological sources),
+    'no'/'false' or False -> False (local sources, Redshift = 0). Anything else raises a ValueError.
+    """
+    if isinstance(value, np.ndarray) and value.size == 1:
+        value = value.item()
+    if isinstance(value, (bytes, np.bytes_)):
+        value = value.decode("utf-8")
+    if isinstance(value, (bool, np.bool_)):
+        return bool(value)
+    if isinstance(value, str) and value.strip().lower() in d.HUBBLE_FLOW_VALUES:
+        return d.HUBBLE_FLOW_VALUES[value.strip().lower()]
+    raise ValueError(f"Metadata 'HubbleFlow' must be yes/true or no/false, got {value!r}.")
+
+
+HUBBLE_FLOW_HELP = (
+    "Add 'HubbleFlow' to the metadata: 'yes' for cosmological sources (Redshift > 0, source and SSB frames differ "
+    "by the cosmological redshift), 'no' for local sources such as the Milky Way, LMC or Andromeda (Redshift = 0)."
+)
+
+
+def _check_required(data: QTable, source_type: str, in_hubble_flow: bool = True) -> None:
     """Raise if a required column is missing and cannot be derived from the given ones."""
     cols = set(data.colnames)
     circular = _eccentricity_is_zero_or_absent(data)
     galacto = all(f"Galactocentric{x}" in cols for x in "XYZ")
-    has_redshift = "Redshift" in cols or "LuminosityDistance" in cols or galacto or source_type == "StellarBinaryWDWD"
+    # the redshift is known (SSB-frame quantities can be converted): given, derivable from a distance, or 0 (local)
+    has_redshift = "Redshift" in cols or "LuminosityDistance" in cols or galacto or not in_hubble_flow
     missing = []
     for col in d.COLUMNS[source_type]["REQUIRED_COLUMNS"]:
         if col in cols:
             continue
         derivable = False
-        if col == "LuminosityDistance":
-            derivable = "Redshift" in cols or galacto
+        if col == "LuminosityDistance":  # from the redshift only for cosmological sources
+            derivable = ("Redshift" in cols and in_hubble_flow) or galacto
         elif col == "OrbitalFrequencySourceFrame":
             derivable = (has_redshift and "OrbitalFrequencySSBFrame" in cols) or (circular and (
                 "GW22FrequencySourceFrame" in cols or (has_redshift and "GW22FrequencySSBFrame" in cols)))
@@ -479,7 +502,12 @@ def _check_redundant_inputs(data: QTable, given: set, source_type: str, circ: np
     v = lambda c: _values(data, c, source_type)
     zp1 = 1 + v("Redshift") if "Redshift" in data.colnames else None
     all_rows = np.ones(len(data), dtype=bool)
-    z_note = "" if "Redshift" in given else " (Redshift from LuminosityDistance with Planck15)"
+    if "Redshift" in given or zp1 is None:
+        z_note = ""
+    elif np.all(zp1 == 1):
+        z_note = " (Redshift = 0: HubbleFlow = no)"
+    else:
+        z_note = " (Redshift from LuminosityDistance with Planck15)"
 
     def check_group(what, entries):
         entries = [e for e in entries if e is not None]
@@ -768,6 +796,10 @@ def validate_and_complete_data(
     if sky.lower() not in allowed_sky:
         raise ValueError(f"SkyCoordinateSystem must be one of {list(allowed_sky.values())} in metadata, got '{sky}'.")
     user_metadata['SkyCoordinateSystem'] = allowed_sky[sky.lower()]
+    if 'HubbleFlow' not in user_metadata:
+        raise ValueError(f"Entry 'HubbleFlow' is required in metadata. {HUBBLE_FLOW_HELP}")
+    in_hubble_flow = hubble_flow(user_metadata['HubbleFlow'])
+    user_metadata['HubbleFlow'] = "yes" if in_hubble_flow else "no"
     if 'LISA_EPOCH_TCB' not in user_metadata:
         user_metadata['LISA_EPOCH_TCB'] = LISA_EPOCH_TCB  # Add epoch info
     if 'DateCreation' not in user_metadata:
@@ -784,7 +816,7 @@ def validate_and_complete_data(
     spec = _schema(source_type)
     P2 = d.COLUMNS[source_type]["OPTIONAL_COLUMNS"]
     v = lambda c: _values(data, c, source_type)
-    _check_required(data, source_type)
+    _check_required(data, source_type, in_hubble_flow)
     missing_columns_op = [col for col in P2 if col not in data.colnames]
     if missing_columns_op:
         warnings.warn(f"Optional columns not provided: {missing_columns_op}")
@@ -805,30 +837,40 @@ def validate_and_complete_data(
         elif "LuminosityDistance" in spec:
             data["LuminosityDistance"] = dist.to(u.Mpc)
 
-    if "Redshift" in given and "LuminosityDistance" in data.colnames:
-        dL_from_z = Planck15.luminosity_distance(v("Redshift")).to_value(u.Mpc)
-        dL_atol = Planck15.luminosity_distance(d.COSMOLOGY_ATOL_Z).to_value(u.Mpc)
-        _agree("LuminosityDistance", v("LuminosityDistance"), "the Planck15 distance of Redshift", dL_from_z,
-               np.ones(len(data), dtype=bool), "distance and redshift", rtol=d.COSMOLOGY_RTOL, atol=dL_atol)
-    # local sources (Milky Way, Local Group): no cosmological redshift, z = 0 with a non-zero distance
-    if "Redshift" not in data.colnames and source_type == "StellarBinaryWDWD":
-        warnings.warn("Redshift not given: set to 0 (galactic WD-WD).")
-        data["Redshift"] = np.zeros(len(data)) * u.dimensionless_unscaled
-    if "Redshift" not in data.colnames and "LuminosityDistance" in data.colnames:
-        dL = v("LuminosityDistance")
-        local = dL <= Planck15.luminosity_distance(d.COSMOLOGY_ATOL_Z).to_value(u.Mpc)
-        if local.any():
-            warnings.warn(f"Redshift derived from LuminosityDistance with Planck15 also for {local.sum()} sources "
-                          f"closer than {Planck15.luminosity_distance(d.COSMOLOGY_ATOL_Z):.3g} (z < "
-                          f"{d.COSMOLOGY_ATOL_Z:g}): for local sources (Milky Way, Local Group) give Redshift = 0 (no "
-                          "cosmological redshift).")
-        data["Redshift"] = _z_from_dL(dL) * u.dimensionless_unscaled
-    if "LuminosityDistance" not in data.colnames and "Redshift" in given and "LuminosityDistance" in spec:
-        if np.all(v("Redshift") > 0):
+    rows_all = np.ones(len(data), dtype=bool)
+    local_mpc = d.LOCAL_DISTANCE_MPC
+    if not in_hubble_flow:
+        # local sources: no cosmological redshift; the distance is the actual distance (no cosmology involved)
+        if "Redshift" in given and np.any(v("Redshift") != 0):
+            bad = np.flatnonzero(v("Redshift") != 0)
+            raise ValueError(f"HubbleFlow = no (local sources), but Redshift is not 0 in {bad.size} rows (e.g. row "
+                             f"{bad[0]}: {v('Redshift')[bad[0]]:.6g}). Give Redshift = 0 (or no Redshift column), "
+                             "or set HubbleFlow = yes for cosmological sources.")
+        if "Redshift" not in given:
+            data["Redshift"] = np.zeros(len(data)) * u.dimensionless_unscaled
+        if "LuminosityDistance" in data.colnames and np.any(v("LuminosityDistance") > local_mpc):
+            far = v("LuminosityDistance") > local_mpc
+            warnings.warn(f"HubbleFlow = no (local sources, Redshift = 0), but {far.sum()} sources are farther than "
+                          f"{local_mpc:g} Mpc (up to {v('LuminosityDistance').max():.4g} Mpc): check the HubbleFlow flag.")
+    else:
+        # cosmological sources: Redshift > 0, related to the distance by the Planck15 cosmology
+        if "Redshift" in given and np.any(v("Redshift") == 0):
+            bad = np.flatnonzero(v("Redshift") == 0)
+            raise ValueError(f"HubbleFlow = yes (cosmological sources), but Redshift = 0 in {bad.size} rows (e.g. row "
+                             f"{bad[0]}). For local sources (e.g. Milky Way, LMC, Andromeda) set HubbleFlow = no.")
+        if "Redshift" in given and "LuminosityDistance" in data.colnames:
+            dL_from_z = Planck15.luminosity_distance(v("Redshift")).to_value(u.Mpc)
+            _agree("LuminosityDistance", v("LuminosityDistance"), "the Planck15 distance of Redshift", dL_from_z,
+                   rows_all, "distance and redshift", rtol=d.COSMOLOGY_RTOL)
+        if "Redshift" not in given and "LuminosityDistance" in data.colnames:
+            data["Redshift"] = _z_from_dL(v("LuminosityDistance")) * u.dimensionless_unscaled
+        if "LuminosityDistance" not in data.colnames and "Redshift" in given and "LuminosityDistance" in spec:
             data["LuminosityDistance"] = Planck15.luminosity_distance(v("Redshift")).to(u.Mpc)
-        elif "LuminosityDistance" in d.COLUMNS[source_type]["REQUIRED_COLUMNS"]:
-            raise ValueError("LuminosityDistance is required and cannot be derived from Redshift = 0 "
-                             f"(rows {np.flatnonzero(v('Redshift') == 0)[:5].tolist()}): give LuminosityDistance.")
+        if "LuminosityDistance" in data.colnames and np.any(v("LuminosityDistance") < local_mpc):
+            near = v("LuminosityDistance") < local_mpc
+            warnings.warn(f"HubbleFlow = yes (cosmological sources), but {near.sum()} sources are closer than "
+                          f"{local_mpc:g} Mpc (redshift from Planck15 down to {v('Redshift').min():.3g}): for local "
+                          "sources (Milky Way, LMC, Andromeda) set HubbleFlow = no.")
 
     ##########################################################################################
     # 4. redundant inputs (frames, circular orbits, masses)
@@ -1465,10 +1507,20 @@ def read_or_update_hdf5(
                     continue
                 if k not in d.METADATA:
                     raise ValueError(f"Wrong entry:'{k}' in metadata.")
+                if k == "HubbleFlow":
+                    v = "yes" if hubble_flow(v) else "no"
+                    if k in metadata_grp.attrs:
+                        if hubble_flow(metadata_grp.attrs[k]) == hubble_flow(v):
+                            continue
+                    elif "Redshift" in binaries:  # adding the flag to an older catalogue: it must describe it
+                        z = np.asarray(binaries["Redshift"][()], dtype=float)
+                        if (v == "no") != bool(np.all(z == 0)):
+                            raise ValueError(f"HubbleFlow = {v} does not describe {hdf5_path}: its Redshift is "
+                                             f"{'not ' if v == 'no' else ''}0 (min {z.min():.3g}, max {z.max():.3g}).")
                 if k in metadata_grp.attrs:
                     if _meta_as_list(metadata_grp.attrs[k]) == _meta_as_list(v):
                         continue
-                    if k in ("NumberBinaries", "SourceType"):
+                    if k in ("NumberBinaries", "SourceType", "HubbleFlow"):
                         raise ValueError(f"Metadata '{k}' cannot be changed by an update "
                                          f"(file: {metadata_grp.attrs[k]!r}, new: {v!r}).")
                     if not overwrite:

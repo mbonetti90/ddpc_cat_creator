@@ -237,6 +237,19 @@ def test_description_round_trip():
     assert m["Version"] == "1.0"
 
 
+def test_description_indentation_of_notebook_string_removed():
+    # a triple-quoted string in an indented dict (as in pipeline.ipynb) carries the code indentation
+    desc = """First line.
+    Second line.
+      indented item
+    Last line."""
+    meta = {**META, "Description": desc}
+    path = make(bhbh_df(3), "StellarBinaryBHBH", "d.hdf5", meta=meta, header=BHBH_MAP)
+    got = metadata(path)["Description"]
+    got = got if isinstance(got, str) else got[0]
+    assert got == "First line.\nSecond line.\n  indented item\nLast line."
+
+
 def test_template_metadata_files_are_valid():
     meta = func.parse_metadata_file(os.path.join(TEMPLATES, "random_metadata1.txt"))
     assert "CommonDatasetName" in meta

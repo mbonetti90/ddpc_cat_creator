@@ -136,7 +136,7 @@ Note0: when the metadata are given as a Python dict (`write_temp_inputs`), use P
 
 Note1: `CommonDatasetName` (e.g. `mojito-light`, `mojito-heavy`) is required: it is stored in the metadata and appended to the output file name.
 
-Note2: the `Description` field can span multiple lines if it is enclosed in triple double quotes `"""..."""` (recommended: inside it, empty lines, lines starting with `#`, indentation and quotes are preserved).
+Note2: the `Description` field can span multiple lines if it is enclosed in triple double quotes `"""..."""` (recommended: inside it, empty lines, lines starting with `#`, quotes and relative indentation are preserved; the indentation common to all lines after the first is removed, so an indented Python string gets no leading spaces).
 Enclosing it in single double quotes `"..."` still works, but then the description ends at the first line ending with `"`.
 
 Note3: `SkyCoordinateSystem` must be `Equatorial` or `Ecliptic`. `NumberBinaries`, `SourceType`, `DateCreation` and `LISA_EPOCH_TCB` are filled in by the code.

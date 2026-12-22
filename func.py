@@ -6,6 +6,7 @@ import matplotlib.pyplot as plt
 import numpy as np
 import math
 import re
+import textwrap
 import csv
 import os
 import io
@@ -2182,6 +2183,15 @@ def has_header(
     return False
 
 ########################################################################################################
+def _join_description(lines: list) -> str:
+    """Join the lines of a multi-line Description. The first line follows the opening quotes on
+    the 'Description:' line; the indentation common to the following lines is removed, keeping
+    their relative indentation (e.g. the indentation of a triple-quoted string in a notebook)."""
+    if len(lines) <= 1:
+        return '\n'.join(lines)
+    return lines[0] + '\n' + textwrap.dedent('\n'.join(lines[1:]))
+
+
 def parse_metadata_file(
     filepath: str
 ) -> dict:
@@ -2197,7 +2207,10 @@ def parse_metadata_file(
     The Description can span multiple lines: enclose it in triple double quotes
     (Description: \"\"\"...\"\"\"), recommended, or in single double quotes (Description: "...", the
     description then ends at the first line ending with a double quote). Inside the Description,
-    empty lines, lines starting with '#' and indentation are preserved.
+    empty lines and lines starting with '#' are preserved, and so is the indentation of a line
+    relative to the others: the indentation common to all lines after the first is removed (as
+    textwrap.dedent does), so a Description written as an indented Python string gets no
+    leading spaces.
     Parameters:
         filepath (str): Path to the metadata file.
     Returns:
@@ -2215,7 +2228,7 @@ def parse_metadata_file(
                 line = raw_line.rstrip()
                 if line.endswith(closing):
                     description_lines.append(line[: -len(closing)])
-                    metadata['Description'] = ['\n'.join(description_lines)]
+                    metadata['Description'] = [_join_description(description_lines)]
                     closing = None
                     description_lines = []
                 else:

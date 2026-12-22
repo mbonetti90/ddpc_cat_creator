@@ -41,16 +41,17 @@ def test_column_values_do_not_depend_on_other_columns():
 
 def test_column_generator_streams():
     gen = lambda rs, c="MeanAnomaly": func.column_generator(rs, c).uniform(size=50)
-    np.testing.assert_array_equal(gen(42), gen((42, 1)))           # an integer seed is chunk 1
+    np.testing.assert_array_equal(gen(42), gen((42, 0)))           # an integer seed is chunk 0
     np.testing.assert_array_equal(gen(42), gen(np.int64(42)))
     assert not np.allclose(gen(42), gen(43))
-    assert not np.allclose(gen((42, 2)), gen((43, 1)))             # no overlap between seeds and chunks
+    assert not np.allclose(gen((42, 1)), gen(42))                  # chunks differ
+    assert not np.allclose(gen((42, 1)), gen((43, 0)))             # no overlap between seeds and chunks
     assert not np.allclose(gen((42, 2)), gen(44))
     assert not np.allclose(gen(42), gen(42, "OrbitalPhase"))       # columns are independent
     np.testing.assert_array_equal(gen(42)[:10], func.column_generator(42, "MeanAnomaly").uniform(size=10))
 
 
-@pytest.mark.parametrize("bad", [-1, 1.5, True, "42", (42,), (42, 0), (42, -1), (42, 1, 2), (42, 1.0), (-1, 1)])
+@pytest.mark.parametrize("bad", [-1, 1.5, True, "42", (42,), (42, -1), (42, 1, 2), (42, 1.0), (-1, 1)])
 def test_invalid_randomstate(bad):
     with pytest.raises(ValueError, match="randomstate"):
         make(bhbh_df(3), "StellarBinaryBHBH", "bad.hdf5", header=BHBH_MAP, randomstate=bad)
@@ -58,9 +59,10 @@ def test_invalid_randomstate(bad):
 
 def test_random_metadata_of_one_pass_and_chunk():
     m = metadata(make(bhbh_df(3), "StellarBinaryBHBH", "one.hdf5", header=BHBH_MAP, randomstate=5))
-    assert m["RandomSeed"] == 5 and m["NumberChunks"] == 1 and "ChunkIndex" not in m
-    m = metadata(make(bhbh_df(3), "StellarBinaryBHBH", "chunk.hdf5", header=BHBH_MAP, randomstate=(5, 3)))
-    assert m["RandomSeed"] == 5 and m["ChunkIndex"] == 3 and "NumberChunks" not in m
+    assert m["RandomSeed"] == 5 and m["NumberChunks"] == 1 and m["RowsPerChunk"] == 3 and "ChunkIndex" not in m
+    for k in (0, 3):
+        m = metadata(make(bhbh_df(3), "StellarBinaryBHBH", f"chunk{k}.hdf5", header=BHBH_MAP, randomstate=(5, k)))
+        assert m["RandomSeed"] == 5 and m["ChunkIndex"] == k and "NumberChunks" not in m and "RowsPerChunk" not in m
 
 
 def test_random_metadata_given_by_the_user():
@@ -71,22 +73,25 @@ def test_random_metadata_given_by_the_user():
         make(bhbh_df(3), "StellarBinaryBHBH", "y.hdf5", meta={**META, "NumberChunks": 2}, header=BHBH_MAP)
 
 
-def chunks(seed_and_index, n=30):
-    """Chunks of one catalogue: rows split in pieces of 10, made with the given randomstate pairs."""
+def chunks(seed_and_index, n=30, sizes=None):
+    """Chunks of one catalogue: rows split in pieces of 10 (or of the given sizes), made with the given randomstates."""
     df = bhbh_df(n)
+    sizes = sizes or [10] * len(seed_and_index)
+    edges = np.concatenate([[0], np.cumsum(sizes)])
     files = []
     for j, rs in enumerate(seed_and_index):
-        part = df.iloc[10 * j: 10 * (j + 1)].reset_index(drop=True)
+        part = df.iloc[edges[j]: edges[j + 1]].reset_index(drop=True)
         files.append(make(part, "StellarBinaryBHBH", f"part{j}.hdf5", header=BHBH_MAP, randomstate=rs))
     return files
 
 
 def test_merged_chunks_reproduce_chunk_by_chunk():
-    files = chunks([(9, 1), (9, 2), (9, 3)])
+    files = chunks([(9, 0), (9, 1), (9, 2)], sizes=[10, 10, 7])
     cm.merge_hdf5(files, "merged.hdf5")
     m, b = metadata("merged.hdf5"), binaries("merged.hdf5")
-    assert m["NumberChunks"] == 3 and m["RandomSeed"] == 9 and "ChunkIndex" not in m and m["NumberBinaries"] == 30
-    # the first chunk equals a one-pass run with the integer seed on the same rows
+    assert m["NumberChunks"] == 3 and m["RowsPerChunk"] == 10 and m["RandomSeed"] == 9 and m["NumberBinaries"] == 27
+    assert "ChunkIndex" not in m
+    # chunk 0 equals a one-pass run with the integer seed on the same rows
     one = binaries(make(bhbh_df(30).iloc[:10].reset_index(drop=True), "StellarBinaryBHBH", "one.hdf5",
                         header=BHBH_MAP, randomstate=9))
     for c in RANDOM:
@@ -96,10 +101,11 @@ def test_merged_chunks_reproduce_chunk_by_chunk():
 
 
 @pytest.mark.parametrize("states, match", [
-    ([(9, 1), (9, 3)], "ChunkIndex 1..2"),
-    ([(9, 2), (9, 1)], "ChunkIndex 1..2"),
-    ([(9, 1), (8, 2)], "same RandomSeed"),
-    ([9, (9, 2)], "no ChunkIndex"),
+    ([(9, 1), (9, 2)], "ChunkIndex 0..1"),                   # numbered from 0
+    ([(9, 0), (9, 2)], "ChunkIndex 0..1"),
+    ([(9, 1), (9, 0)], "ChunkIndex 0..1"),
+    ([(9, 0), (8, 1)], "same RandomSeed"),
+    ([9, (9, 1)], "no ChunkIndex"),
     ([9, 10], "no ChunkIndex"),
 ])
 def test_merge_rejects_wrong_chunks(states, match):
@@ -108,8 +114,15 @@ def test_merge_rejects_wrong_chunks(states, match):
         cm.merge_hdf5(files, "merged.hdf5", delete_inputs=False)
 
 
+@pytest.mark.parametrize("sizes", [[7, 10], [10, 7, 10], [10, 10, 11]])
+def test_merge_rejects_irregular_chunk_sizes(sizes):
+    files = chunks([(9, k) for k in range(len(sizes))], n=33, sizes=sizes)
+    with pytest.raises(ValueError, match="same number of rows except the last"):
+        cm.merge_hdf5(files, "merged.hdf5", delete_inputs=False)
+
+
 def test_merge_of_files_without_random_metadata_warns():
-    files = chunks([(9, 1), (9, 2)])
+    files = chunks([(9, 0), (9, 1)])
     for f in files:
         with h5py.File(f, "a") as h:
             for k in ("RandomSeed", "ChunkIndex"):
@@ -122,7 +135,7 @@ def test_merge_of_files_without_random_metadata_warns():
 def test_update_cannot_change_random_metadata():
     path = make(bhbh_df(3), "StellarBinaryBHBH", "u.hdf5", header=BHBH_MAP, randomstate=5)
     func.read_or_update_hdf5(path, "StellarBinaryBHBH", new_metadata={"RandomSeed": 5})  # same value: fine
-    for k, v in (("RandomSeed", 6), ("NumberChunks", 2), ("ChunkIndex", 1)):
+    for k, v in (("RandomSeed", 6), ("NumberChunks", 2), ("RowsPerChunk", 2), ("ChunkIndex", 1)):
         with pytest.raises(ValueError, match="cannot be set"):
             func.read_or_update_hdf5(path, "StellarBinaryBHBH", new_metadata={k: v})
 
@@ -135,7 +148,7 @@ def test_cli_chunk(tmp_path):
     shutil.copy(data, "d.csv"), shutil.copy(meta, "m.txt"), shutil.copy(header, "h.txt")
     cmd = [sys.executable, f"{REPO}/catalog_maker.py", "--sourcetype", "StellarBinaryBHBH", "--input_data", "d.csv",
            "--input_metadata", "m.txt", "--input_header", "h.txt", "--output", "cli.hdf5", "--randomstate", "4",
-           "--chunk", "2"]
+           "--chunk", "0"]
     subprocess.run(cmd, check=True, capture_output=True)
     m = metadata("cli_test.hdf5")
-    assert m["RandomSeed"] == 4 and m["ChunkIndex"] == 2
+    assert m["RandomSeed"] == 4 and m["ChunkIndex"] == 0

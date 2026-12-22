@@ -267,8 +267,8 @@ def test_temp_files_do_not_collide():
 
 
 def two_chunks(seed=7):
-    """Two chunks of one catalogue (randomstate=(seed, 1) and (seed, 2)), copied to a.hdf5 and b.hdf5."""
-    for name, k in (("a", 1), ("b", 2)):
+    """Two chunks of one catalogue (randomstate=(seed, 0) and (seed, 1)), copied to a.hdf5 and b.hdf5."""
+    for name, k in (("a", 0), ("b", 1)):
         path = make(bhbh_df(), "StellarBinaryBHBH", f"chunk{k}.hdf5", header=BHBH_MAP, randomstate=(seed, k))
         shutil.copy(path, f"{name}.hdf5")  # no readme next to these copies
 
@@ -278,7 +278,8 @@ def test_merge(tmp_path):
     cm.merge_hdf5(["a.hdf5", "b.hdf5"], "merged.hdf5", delete_inputs=False)
     assert os.path.exists("a.hdf5")
     m = metadata("merged.hdf5")
-    assert m["NumberBinaries"] == 1200 and m["NumberChunks"] == 2 and m["RandomSeed"] == 7 and "ChunkIndex" not in m
+    assert m["NumberBinaries"] == 1200 and m["NumberChunks"] == 2 and m["RowsPerChunk"] == 600
+    assert m["RandomSeed"] == 7 and "ChunkIndex" not in m
     assert len(binaries("merged.hdf5")["Declination"]) == 1200
     with h5py.File("b.hdf5", "a") as f:
         del f["Binaries/Declination"]

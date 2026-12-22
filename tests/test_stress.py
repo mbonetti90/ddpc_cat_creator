@@ -859,7 +859,7 @@ def test_merge_of_chunks_matches_single_run():
     cm.process_catalog(sourcetype="StellarBinaryBHBH", input_data=paths[0], input_metadata=paths[1],
                        input_header=paths[2], output="single.hdf5")
     chunks = []
-    for k, part in enumerate((df.iloc[:15], df.iloc[15:]), start=1):
+    for k, part in enumerate((df.iloc[:25], df.iloc[25:])):  # 25 rows per chunk, the last has 15
         p = cm.write_temp_inputs(part.reset_index(drop=True), META, header)
         cm.process_catalog(sourcetype="StellarBinaryBHBH", input_data=p[0], input_metadata=p[1],
                            input_header=p[2], output=f"chunk{k}.hdf5", randomstate=(42, k))
@@ -870,17 +870,17 @@ def test_merge_of_chunks_matches_single_run():
     assert set(single) == set(merged)
     with h5py.File("merged.hdf5", "r") as f:
         meta = dict(f["Metadata"].attrs)
-    assert meta["NumberChunks"] == 2 and meta["RandomSeed"] == 42 and "ChunkIndex" not in meta
+    assert meta["NumberChunks"] == 2 and meta["RowsPerChunk"] == 25 and meta["RandomSeed"] == 42 and "ChunkIndex" not in meta
     sampled = ("InclinationAngle", "PolarisationAngle", "MeanAnomaly", "OrbitalPhase", "AzimuthalAnglePrimarySpin",
                "AzimuthalAngleSecondarySpin", "PrimarySpinCompX", "PrimarySpinCompY", "SecondarySpinCompX",
                "SecondarySpinCompY")
     for c in single:
         if c not in sampled:
             np.testing.assert_array_equal(merged[c], single[c], err_msg=c)
-        else:  # chunk 1 = (42, 1) = seed 42: same random values as the single run; chunk 2 has its own
-            np.testing.assert_array_equal(merged[c][:15], single[c][:15], err_msg=c)
+        else:  # chunk 0 = (42, 0) = seed 42: same random values as the single run; chunk 1 has its own
+            np.testing.assert_array_equal(merged[c][:25], single[c][:25], err_msg=c)
             if "Comp" not in c:  # the components are 0 for aligned spins: only the angles are random
-                assert not np.allclose(merged[c][15:], single[c][15:]), c
+                assert not np.allclose(merged[c][25:], single[c][25:]), c
 
 
 def test_update_adds_a_column_and_checks_it():

@@ -139,7 +139,7 @@ Note1: `CommonDatasetName` (e.g. `mojito-light`, `mojito-heavy`) is required: it
 Note2: the `Description` field can span multiple lines if it is enclosed in triple double quotes `"""..."""` (recommended: inside it, empty lines, lines starting with `#`, quotes and relative indentation are preserved; the indentation common to all lines after the first is removed, so an indented Python string gets no leading spaces).
 Enclosing it in single double quotes `"..."` still works, but then the description ends at the first line ending with `"`.
 
-Note3: `SkyCoordinateSystem` must be `Equatorial` or `Ecliptic`. `NumberBinaries`, `SourceType`, `DateCreation`, `LISA_EPOCH_TCB` and the random-sampling entries `RandomSeed`, `NumberChunks` / `ChunkIndex` (see [Random sampling and reproducibility](#random-sampling-and-reproducibility)) are filled in by the code.
+Note3: `SkyCoordinateSystem` must be `Equatorial` or `Ecliptic`. `NumberBinaries`, `SourceType`, `DateCreation`, `LISA_EPOCH_TCB` and the random-sampling entries `RandomSeed`, `NumberChunks`, `RowsPerChunk` / `ChunkIndex` (see [Random sampling and reproducibility](#random-sampling-and-reproducibility)) are filled in by the code.
 
 Note3b: `HubbleFlow` is required. It says whether the sources are carried by the expansion of the Universe:
 - `yes` (or `true`): **cosmological sources** (MBHB, EMRI, extragalactic stellar-mass binaries). `Redshift` must be > 0
@@ -233,7 +233,7 @@ Arguments explanation:
 - `--output`: (Optional) Path to output `.hdf5` file. For update modes, this must be an existing file to modify.
 - `--plot`: (Optional) Generate plots of datasets in the HDF5.  
 - `--randomstate`: (Optional) Seed of the random sampling of missing optional columns (non-negative integer, default: 42); stored in the metadata as `RandomSeed`. Use a different seed for every catalogue. The global numpy random state is not modified.  
-- `--chunk`: (Optional) Index (1, 2, ...) of this chunk when a big catalogue is made in chunks, all with the same `--randomstate`, to be joined with `merge_hdf5` (see [Random sampling and reproducibility](#random-sampling-and-reproducibility)). Stored as `ChunkIndex`.  
+- `--chunk`: (Optional) Index (0, 1, ..., K-1) of this chunk when a big catalogue is made in K chunks, all with the same `--randomstate`, to be joined with `merge_hdf5` (see [Random sampling and reproducibility](#random-sampling-and-reproducibility)). Stored as `ChunkIndex`.  
 - `--verbose`: (Optional) Increase output verbosity.
 - `--read`: (Optional) Read-only mode; supply the HDF5 file path as value.
 - `--update`: (Optional) Update by appending missing columns from provided input.
@@ -296,7 +296,7 @@ data, meta, astro = process_catalog(
 data, meta, astro = process_catalog(sourcetype="MBHB", read="my_catalog_mojito-heavy.hdf5")
 ```
 
-Big catalogues can be processed in chunks (one `process_catalog` call per chunk, with `randomstate=(seed, chunk)`, chunk = 1, 2, ...,
+Big catalogues can be processed in chunks (one `process_catalog` call per chunk, with `randomstate=(seed, chunk)`, chunk = 0, 1, ...,
 see [Random sampling and reproducibility](#random-sampling-and-reproducibility)) and merged with
 `merge_hdf5(list_of_files, output="catalog.hdf5")`. The files are checked for consistency before merging; by default they are deleted
 after a successful merge (`delete_inputs=False` keeps them). Neither `process_catalog` (create mode) nor `merge_hdf5` replaces
@@ -423,32 +423,37 @@ polarisation, phases, spin angles, sky position, ...) are drawn at random. The d
 - **One seed per catalogue.** The source type and the dataset name are not part of the key: two catalogues made
   with the same seed get the same random values row by row (e.g. the same inclination for source 0 of both). Use a
   different seed for every catalogue (population), e.g. 42, 43, 44, ... as in `pipeline.ipynb`.
-- **Chunks.** A big catalogue can be made in chunks, one `process_catalog` call per chunk with
-  `randomstate=(seed, chunk)`, `chunk = 1, 2, ...` (CLI `--randomstate SEED --chunk K`), all with the same seed, and
-  then joined with `merge_hdf5`. An integer seed is the same as `(seed, 1)`, so chunk 1 equals a single-pass run on
-  the same rows. `(seed, chunk)` pairs never collide: chunk 2 of seed 42 is not chunk 1 of seed 43 (passing
-  `seed + i` as the seed of the i-th chunk would make them collide).
+- **Chunks.** A big catalogue can be made in K chunks, one `process_catalog` call per chunk with
+  `randomstate=(seed, chunk)`, chunks numbered from 0: `chunk = 0, 1, ..., K-1` (CLI `--randomstate SEED --chunk k`),
+  all with the same seed and the same number of rows except the last chunk (which may have fewer), and then joined
+  with `merge_hdf5`. An integer seed is the same as `(seed, 0)`, so chunk 0 equals a single-pass run on the same rows.
+  `(seed, chunk)` pairs never collide: chunk 1 of seed 42 is not chunk 0 of seed 43 (passing `seed + i` as the seed
+  of the i-th chunk would make them collide).
 - **Metadata.** The code records how the random columns were drawn (these entries cannot be given in the metadata
   file with a different value, nor changed by an update):
-  - `RandomSeed`: the seed;
+  - `RandomSeed`: the seed used;
   - `NumberChunks`: 1 for a catalogue made in one pass (`randomstate=seed`), K for K chunks joined by `merge_hdf5`;
+  - `RowsPerChunk`: rows of every chunk except the last, which may have fewer (`N_per_chunk` in the notebooks); for a
+    catalogue made in one pass, its number of rows;
   - `ChunkIndex`: only in a single chunk made with `randomstate=(seed, chunk)`. `merge_hdf5` checks that the files
-    have the same `RandomSeed` and `ChunkIndex` 1, 2, ..., K in the order given, then writes `NumberChunks = K`
-    without `ChunkIndex`. Files made before these entries existed are merged with a warning, without `NumberChunks`.
-- **Reproducing a catalogue.** Run chunk k = 1, ..., `NumberChunks` with `randomstate=(RandomSeed, k)` on the same
-  input rows, in the same order and with the same rows per chunk (`N_per_chunk` in the notebooks), with the same
-  version of the code; with `NumberChunks = 1`, `randomstate=RandomSeed` on the whole input.
+    have the same `RandomSeed`, `ChunkIndex` 0, 1, ..., K-1 in the order given and the same number of rows except
+    the last, then writes `NumberChunks = K` and `RowsPerChunk` without `ChunkIndex`. Files made before these entries
+    existed are merged with a warning, without them.
+- **Reproducing a catalogue.** Split the same input rows, in the same order, into chunks of `RowsPerChunk` rows and run
+  chunk k = 0, ..., `NumberChunks`-1 with `randomstate=(RandomSeed, k)`, with the same version of the code; with
+  `NumberChunks = 1`, `randomstate=RandomSeed` on the whole input.
 
 Example (a catalogue made in chunks):
 ```python
 SEED = 43
 files = []
-for i in range(n_chunks):
+n_chunks = (len(df) - 1) // N_per_chunk + 1
+for i in range(n_chunks):   # chunks 0, 1, ..., n_chunks-1
     data_path, meta_path, header_path, _ = write_temp_inputs(df[i * N_per_chunk:(i + 1) * N_per_chunk], meta_dict, header_mapping)
     process_catalog(sourcetype="StellarBinaryWDWD", input_data=data_path, input_metadata=meta_path,
-                    input_header=header_path, output=f"chunk{i}.hdf5", randomstate=(SEED, i + 1))
+                    input_header=header_path, output=f"chunk{i}.hdf5", randomstate=(SEED, i))
     files.append(f"chunk{i}_mojito-heavy.hdf5")
-merge_hdf5(files, output="catalog_mojito-heavy.hdf5")   # NumberChunks = n_chunks, RandomSeed = 43
+merge_hdf5(files, output="catalog_mojito-heavy.hdf5")   # RandomSeed = 43, NumberChunks = n_chunks, RowsPerChunk = N_per_chunk
 ```
 
 ### 5. HDF5 Output Structure
@@ -463,7 +468,7 @@ Each generated `.hdf5` file has the following structure with two groups:
 |-- Metadata
 
     - Metadata dict with fields such as Version, Date, Owners, Description, Waveform, etc., and the random-sampling
-      entries `RandomSeed` and `NumberChunks` (`ChunkIndex` in a single chunk).
+      entries `RandomSeed`, `NumberChunks` and `RowsPerChunk` (`ChunkIndex` in a single chunk).
 
 A README file is also generated alongside the HDF5 file, summarizing its contents and metadata.
 

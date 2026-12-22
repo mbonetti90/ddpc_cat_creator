@@ -389,9 +389,11 @@ def merge_hdf5(files, output, data_groups=("Binaries", "Astro"), delete_inputs=T
     same SourceType, CommonDatasetName and HubbleFlow, and consistent row counts.
 
     The files must be the chunks of one catalogue, made with randomstate=(seed, chunk): the same
-    RandomSeed, and ChunkIndex = 1, 2, ..., K in the order given. The merged file has NumberChunks = K
-    (and no ChunkIndex), so it can be reproduced chunk by chunk (see define.py). Files made before
-    RandomSeed existed (no RandomSeed, NumberChunks or ChunkIndex) are merged with a warning.
+    RandomSeed, ChunkIndex = 0, 1, ..., K-1 in the order given, and the same number of rows in every
+    chunk except the last (which may have fewer). The merged file has NumberChunks = K and
+    RowsPerChunk = rows of chunk 0 (and no ChunkIndex), so it can be reproduced chunk by chunk (see
+    define.py). Files made before RandomSeed existed (no RandomSeed, NumberChunks or ChunkIndex) are
+    merged with a warning.
     """
     files = list(files)
     if not files:
@@ -414,10 +416,11 @@ def merge_hdf5(files, output, data_groups=("Binaries", "Astro"), delete_inputs=T
 
     def random_info(fname):
         with h5py.File(fname, "r") as f:
-            return {k: f["Metadata"].attrs.get(k) for k in ("RandomSeed", "NumberChunks", "ChunkIndex")}
+            return {k: f["Metadata"].attrs.get(k) for k in ("RandomSeed", "NumberChunks", "RowsPerChunk", "ChunkIndex")}
 
     ref_groups, _, ref_meta = describe(files[0])
     total_rows = 0
+    chunk_rows = []
     for fname in files:
         groups, rows, meta = describe(fname)
         if groups.keys() != ref_groups.keys():
@@ -429,8 +432,9 @@ def merge_hdf5(files, output, data_groups=("Binaries", "Astro"), delete_inputs=T
         if meta != ref_meta:
             raise ValueError(f"{fname} has {meta}, {files[0]} has {ref_meta}.")
         total_rows += rows.get("Binaries", 0)
+        chunk_rows.append(rows.get("Binaries", 0))
 
-    # chunks of one catalogue: same seed, ChunkIndex 1..K in order
+    # chunks of one catalogue: same seed, ChunkIndex 0..K-1 in order, equal sizes except the last
     rand = [random_info(fname) for fname in files]
     if all(v is None for r in rand for v in r.values()):
         number_chunks = None
@@ -440,15 +444,19 @@ def merge_hdf5(files, output, data_groups=("Binaries", "Astro"), delete_inputs=T
         not_chunks = [fname for fname, r in zip(files, rand) if r["ChunkIndex"] is None]
         if not_chunks:
             raise ValueError(
-                f"merge_hdf5 joins the chunks of one catalogue, made with randomstate=(seed, chunk), chunk = 1, 2, ...: "
+                f"merge_hdf5 joins the chunks of one catalogue, made with randomstate=(seed, chunk), chunk = 0, 1, ...: "
                 f"{not_chunks} have no ChunkIndex (a catalogue made in one pass, or already merged, has NumberChunks)."
             )
         seeds = [int(r["RandomSeed"]) for r in rand]
         if len(set(seeds)) != 1:
             raise ValueError(f"The chunks of one catalogue must have the same RandomSeed; got {seeds} for {files}.")
         chunks = [int(r["ChunkIndex"]) for r in rand]
-        if chunks != list(range(1, len(files) + 1)):
-            raise ValueError(f"The chunks must be given in order with ChunkIndex 1..{len(files)}; got {chunks} for {files}.")
+        if chunks != list(range(len(files))):
+            raise ValueError(f"The chunks must be given in order with ChunkIndex 0..{len(files) - 1}; got {chunks} for {files}.")
+        rows_per_chunk = chunk_rows[0]
+        if any(r != rows_per_chunk for r in chunk_rows[:-1]) or chunk_rows[-1] > rows_per_chunk:
+            raise ValueError(f"Every chunk must have the same number of rows except the last, which may have fewer "
+                             f"(the catalogue is then reproducible from RowsPerChunk); got {chunk_rows} rows for {files}.")
         number_chunks = len(files)
 
     def copy_attributes(src, dst):
@@ -487,6 +495,7 @@ def merge_hdf5(files, output, data_groups=("Binaries", "Astro"), delete_inputs=T
                 if number_chunks is not None:
                     del meta.attrs["ChunkIndex"]
                     meta.attrs["NumberChunks"] = number_chunks
+                    meta.attrs["RowsPerChunk"] = rows_per_chunk
     except Exception:
         if os.path.exists(output):
             os.remove(output)
@@ -544,12 +553,12 @@ def process_catalog(
     Use write_temp_inputs() to create them from in-memory objects.
 
     randomstate: seed of the random sampling of missing optional columns (default 42): an integer, or
-      (seed, chunk) with chunk = 1, 2, ... when a big catalogue is made in chunks to be joined with
-      merge_hdf5 (an integer seed is the same as (seed, 1)). Each sampled column has its own generator,
+      (seed, chunk) with chunk = 0, 1, ..., K-1 when a big catalogue is made in K chunks to be joined with
+      merge_hdf5 (an integer seed is the same as (seed, 0)). Each sampled column has its own generator,
       derived from the seed, the chunk and the column name, so its values do not depend on the other
       columns. Use a different seed for each catalogue (population), and the same seed for all the chunks
-      of one catalogue. The seed and the chunk are stored in the metadata (RandomSeed, NumberChunks or
-      ChunkIndex): see define.py.
+      of one catalogue. The seed and the chunk are stored in the metadata (RandomSeed, NumberChunks and
+      RowsPerChunk, or ChunkIndex): see define.py.
 
     Returns (data QTable, metadata dict, astro QTable or None).
     """
@@ -717,7 +726,7 @@ def main():
         "--chunk",
         type=int,
         default=None,
-        help="Index (1, 2, ...) of this chunk when a big catalogue is made in chunks: the sampling uses "
+        help="Index (0, 1, ..., K-1) of this chunk when a big catalogue is made in K chunks: the sampling uses "
              "(randomstate, chunk), and the chunks are joined with merge_hdf5.",
     )
     parser.add_argument(

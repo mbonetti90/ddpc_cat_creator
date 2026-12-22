@@ -420,20 +420,21 @@ def _z_from_dL(dL_Mpc: np.ndarray) -> np.ndarray:
 # Every sampled column has its own random generator, derived from the seed, the chunk index and the
 # column name (numpy SeedSequence: entropy = [seed, chunk], spawn_key = (crc32(column name),)):
 # - the values of a column do not depend on which other columns are sampled, or in which order;
-# - an integer seed is the same as (seed, 1): a catalogue made in one pass equals its chunk 1;
-# - (seed, chunk) pairs never collide: chunk 2 of seed 42 is not chunk 1 of seed 43;
+# - chunks are numbered from 0: K chunks are 0, 1, ..., K-1;
+# - an integer seed is the same as (seed, 0): a catalogue made in one pass equals its chunk 0;
+# - (seed, chunk) pairs never collide: chunk 1 of seed 42 is not chunk 0 of seed 43;
 # - row i of a column gets the i-th number of that column's stream, so the values follow the row order
 #   (and, for a catalogue made in chunks, the chunk size).
 # Catalogues of different populations should use different seeds: the source type and the dataset
 # name are not part of the key, so two catalogues with the same seed share the same streams.
-# The seed and the chunks are stored in the metadata (RandomSeed, NumberChunks, ChunkIndex).
+# The seed and the chunks are stored in the metadata (RandomSeed, NumberChunks, RowsPerChunk, ChunkIndex).
 RANDOMSTATE_HELP = (
-    "randomstate must be a non-negative integer seed, or a pair (seed, chunk) with chunk = 1, 2, ... "
-    "the index of the chunk when a big catalogue is made in chunks (an integer seed is the same as (seed, 1))."
+    "randomstate must be a non-negative integer seed, or a pair (seed, chunk) with chunk = 0, 1, ..., K-1 "
+    "the index of the chunk when a big catalogue is made in K chunks (an integer seed is the same as (seed, 0))."
 )
 
 
-RANDOM_METADATA = ('RandomSeed', 'NumberChunks', 'ChunkIndex')
+RANDOM_METADATA = ('RandomSeed', 'NumberChunks', 'RowsPerChunk', 'ChunkIndex')
 
 
 def parse_randomstate(randomstate) -> tuple[int, int | None]:
@@ -444,8 +445,8 @@ def parse_randomstate(randomstate) -> tuple[int, int | None]:
         if len(randomstate) != 2:
             raise ValueError(f"{RANDOMSTATE_HELP} Got {randomstate!r}.")
         seed, chunk = randomstate
-        if not is_int(chunk) or chunk < 1:
-            raise ValueError(f"{RANDOMSTATE_HELP} Got chunk {chunk!r} (chunks are numbered from 1).")
+        if not is_int(chunk) or chunk < 0:
+            raise ValueError(f"{RANDOMSTATE_HELP} Got chunk {chunk!r} (chunks are numbered from 0).")
         chunk = int(chunk)
     else:
         seed, chunk = randomstate, None
@@ -455,10 +456,10 @@ def parse_randomstate(randomstate) -> tuple[int, int | None]:
 
 
 def column_generator(randomstate, column: str) -> np.random.Generator:
-    """Random generator of one column, from the seed, the chunk index (1 for an integer seed) and the column name."""
+    """Random generator of one column, from the seed, the chunk index (0 for an integer seed) and the column name."""
     seed, chunk = parse_randomstate(randomstate)
     key = zlib.crc32(column.encode("utf-8"))  # stable on every machine (Python's hash() is not)
-    return np.random.default_rng(np.random.SeedSequence(entropy=[seed, chunk or 1], spawn_key=(key,)))
+    return np.random.default_rng(np.random.SeedSequence(entropy=[seed, chunk or 0], spawn_key=(key,)))
 
 
 def _sample_column(column: str, spec_col: dict, n: int, randomstate) -> u.Quantity:
@@ -815,9 +816,10 @@ def validate_and_complete_data(
         user_metadata (dict): metadata of the catalogue
         source_type (str): The type of source to guide optional column completion
         randomstate (int or (int, int), optional): seed of the random sampling of missing optional
-            columns, or (seed, chunk) with chunk = 1, 2, ... for a catalogue made in chunks (an integer
-            seed is the same as (seed, 1)). Each column has its own generator (see column_generator).
-            Stored in the metadata: RandomSeed, and NumberChunks = 1 (integer seed) or ChunkIndex = chunk.
+            columns, or (seed, chunk) with chunk = 0, 1, ..., K-1 for a catalogue made in K chunks (an
+            integer seed is the same as (seed, 0)). Each column has its own generator (see column_generator).
+            Stored in the metadata: RandomSeed, and NumberChunks = 1 and RowsPerChunk = number of rows
+            (integer seed) or ChunkIndex = chunk (a single chunk; merge_hdf5 writes NumberChunks and RowsPerChunk).
 
     Returns:
         QTable: The completed data table
@@ -841,7 +843,8 @@ def validate_and_complete_data(
     user_metadata['NumberBinaries'] = len(data)
     # random sampling: seed and chunk, filled in by the code (see the RANDOMSTATE_HELP comment block)
     seed, chunk = parse_randomstate(randomstate)
-    random_meta = {'RandomSeed': seed, 'NumberChunks': 1} if chunk is None else {'RandomSeed': seed, 'ChunkIndex': chunk}
+    random_meta = ({'RandomSeed': seed, 'NumberChunks': 1, 'RowsPerChunk': len(data)} if chunk is None
+                   else {'RandomSeed': seed, 'ChunkIndex': chunk})
     for key in RANDOM_METADATA:
         if key in user_metadata and str(user_metadata[key]) != str(random_meta.get(key)):
             raise ValueError(f"Metadata '{key}' = {user_metadata[key]!r} is filled in by the code from randomstate "

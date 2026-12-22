@@ -389,7 +389,9 @@ and a row. Nothing is silently corrected.
   - components: magnitude = |S|, polar angle = arccos(Sz/|S|), azimuthal angle = atan2(Sy, Sx);
   - `SpinCompZ` only: aligned spins, magnitude = |Sz|, polar angle 0 (Sz ≥ 0) or π (Sz < 0);
   - magnitude only: polar angle 0 (aligned; EMRI: sampled as in `define.py`);
-  - azimuthal angles that are not given or not defined (aligned spins) are sampled as in `define.py`.
+  - azimuthal angle not given: **0 for (anti-)aligned spins** (Sx = Sy = 0, `SpinCompZ` only, or polar angle 0 or π
+    within `ANGLE_ATOL` = 1e-5), where it is not defined and is never sampled; sampled as in `define.py` only for
+    tilted spins (e.g. EMRI with a sampled polar angle). X and Y components of aligned spins are exactly 0.
   Given representations must agree within `SPIN_ATOL` = 1e-5. A signed `SpinParameter` is out of range: give
   `SpinCompZ` instead. `SpinCompX`/`SpinCompY` require all three components.
 - **Phases**: for circular orbits `MeanAnomaly` and `OrbitalPhase` are the same quantity: if both are given they

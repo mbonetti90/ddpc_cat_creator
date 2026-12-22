@@ -650,10 +650,12 @@ def _complete_spins(data: QTable, given: set, source_type: str, randomstate) -> 
     Spins can be given as magnitude (+ polar/azimuthal angles), as the three components, or as the Z
     component only (aligned spins). The output has magnitude, angles and (where defined) components.
     - components given: magnitude = |S|, polar angle = arccos(Sz/|S|), azimuthal angle = atan2(Sy, Sx)
-      (sampled as in define.py where Sx = Sy = 0);
-    - only Z given: aligned spins, magnitude = |Sz|, polar angle 0 (Sz >= 0) or pi (Sz < 0);
-    - magnitude given: polar angle given, else aligned (0) or sampled as in define.py; azimuthal angle given
-      or sampled.
+      (0 where Sx = Sy = 0);
+    - only Z given: aligned spins, magnitude = |Sz|, polar angle 0 (Sz >= 0) or pi (Sz < 0), azimuthal angle 0;
+    - magnitude given: polar angle given, else aligned (0) or sampled as in define.py; azimuthal angle given,
+      else 0 for (anti-)aligned spins (polar angle 0 or pi within ANGLE_ATOL) and sampled as in define.py
+      for tilted ones.
+    The azimuthal angle of an (anti-)aligned spin is not defined: it is set to 0, never sampled.
     Every given quantity must agree with the others (SPIN_ATOL on the components).
     """
     spec = _schema(source_type)
@@ -673,12 +675,8 @@ def _complete_spins(data: QTable, given: set, source_type: str, randomstate) -> 
             if g(ph_c):
                 ph = v(ph_c)
             else:
-                ph = np.mod(np.arctan2(sy, sx), 2 * np.pi)
-                undefined = (sx == 0) & (sy == 0)  # aligned spins: azimuthal angle not defined by the components
-                if undefined.any() and "sampling" in spec.get(ph_c, {}):
-                    ph = np.where(undefined, _sample_column(ph_c, spec[ph_c], n, randomstate).to_value(u.rad), ph)
-                else:
-                    ph = np.where(undefined, 0.0, ph)
+                # aligned spins (Sx = Sy = 0): azimuthal angle not defined, set to 0
+                ph = np.where((sx == 0) & (sy == 0), 0.0, np.mod(np.arctan2(sy, sx), 2 * np.pi))
             given_vals = {"x": sx, "y": sy, "z": sz}
         elif g(chi_c) or g(comp_c[2]):
             sz = v(comp_c[2]) if g(comp_c[2]) else None
@@ -693,10 +691,12 @@ def _complete_spins(data: QTable, given: set, source_type: str, randomstate) -> 
                 th = np.zeros(n)  # aligned spins
             if g(ph_c):
                 ph = v(ph_c)
-            elif "sampling" in spec.get(ph_c, {}):
-                ph = _sample_column(ph_c, spec[ph_c], n, randomstate).to_value(u.rad)
             else:
+                # (anti-)aligned spins: azimuthal angle not defined, set to 0; tilted spins: sampled if define.py says so
+                aligned = (np.abs(th) <= d.ANGLE_ATOL) | (np.abs(th - np.pi) <= d.ANGLE_ATOL)
                 ph = np.zeros(n)
+                if not aligned.all() and "sampling" in spec.get(ph_c, {}):
+                    ph = np.where(aligned, 0.0, _sample_column(ph_c, spec[ph_c], n, randomstate).to_value(u.rad))
             given_vals = {"z": sz} if sz is not None else {}
         else:
             continue  # no spin information (the required check has already run)

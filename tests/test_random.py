@@ -155,7 +155,7 @@ def test_cli_chunk(tmp_path):
 
 
 def test_aligned_and_antialigned_spins_have_zero_xy_components():
-    """Only Sz given: X and Y are exactly 0 (sin(pi) is not 0 in floating point), whatever the sampled azimuth."""
+    """Only Sz given: X and Y are exactly 0 (sin(pi) is not 0 in floating point) and the azimuthal angle is 0."""
     df = bhbh_df(6)[["m1", "m2", "f", "dl"]].assign(sz1=[0.5, -0.5] * 3, sz2=[-0.2, 0.3] * 3)
     header = {k: v for k, v in BHBH_MAP.items() if "SpinParameter" not in k}
     header.update({"PrimarySpinCompZ": "sz1[]", "SecondarySpinCompZ": "sz2[]"})
@@ -165,4 +165,34 @@ def test_aligned_and_antialigned_spins_have_zero_xy_components():
             assert np.all(b[c] == 0), c
         for body in ("Primary", "Secondary"):  # rows with m1 < m2 are swapped: compare with the output Sz
             np.testing.assert_array_equal(b[f"PolarAngle{body}Spin"], np.where(b[f"{body}SpinCompZ"] < 0, np.pi, 0.0))
+            assert np.all(b[f"AzimuthalAngle{body}Spin"] == 0)
         assert (b["PolarAnglePrimarySpin"] == np.pi).any()
+
+
+def spins_header(**cols):
+    header = {k: v for k, v in BHBH_MAP.items() if "SpinParameter" not in k}
+    header.update(cols)
+    return header
+
+
+def test_aligned_spins_given_as_components_have_zero_azimuth():
+    df = bhbh_df(6)[["m1", "m2", "f", "dl"]].assign(x=0.0, y=0.0, z=[0.5, -0.5] * 3, z2=0.1)
+    header = spins_header(PrimarySpinCompX="x[]", PrimarySpinCompY="y[]", PrimarySpinCompZ="z[]",
+                          SecondarySpinCompX="x[]", SecondarySpinCompY="y[]", SecondarySpinCompZ="z2[]")
+    b = binaries(make(df, "StellarBinaryBHBH", "comp.hdf5", header=header))
+    assert np.all(b["AzimuthalAnglePrimarySpin"] == 0) and np.all(b["AzimuthalAngleSecondarySpin"] == 0)
+
+
+def test_azimuth_zero_for_aligned_rows_sampled_for_tilted_ones():
+    """Magnitude and polar angle given, azimuth missing: 0 where the polar angle is 0 or pi, sampled elsewhere."""
+    th = [0.0, np.pi, 1.0, 0.0, np.pi, 2.0]
+    df = bhbh_df(6).assign(th1=th, th2=0.0)
+    header = {**BHBH_MAP, "PolarAnglePrimarySpin": "th1[rad]", "PolarAngleSecondarySpin": "th2[rad]"}
+    df.loc[1, ["m1", "m2"]] = [25.0, 20.0]  # no primary/secondary swap
+    runs = [binaries(make(df, "StellarBinaryBHBH", f"tilt{seed}.hdf5", header=header, randomstate=seed)) for seed in (1, 2)]
+    tilted = np.array([0, 0, 1, 0, 0, 1], dtype=bool)
+    for b in runs:
+        assert np.all(b["AzimuthalAnglePrimarySpin"][~tilted] == 0)
+        assert np.all(b["AzimuthalAnglePrimarySpin"][tilted] > 0)
+        assert np.all(b["AzimuthalAngleSecondarySpin"] == 0)
+    assert not np.allclose(runs[0]["AzimuthalAnglePrimarySpin"][tilted], runs[1]["AzimuthalAnglePrimarySpin"][tilted])

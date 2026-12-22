@@ -871,16 +871,17 @@ def test_merge_of_chunks_matches_single_run():
     with h5py.File("merged.hdf5", "r") as f:
         meta = dict(f["Metadata"].attrs)
     assert meta["NumberChunks"] == 2 and meta["RowsPerChunk"] == 25 and meta["RandomSeed"] == 42 and "ChunkIndex" not in meta
-    sampled = ("InclinationAngle", "PolarisationAngle", "MeanAnomaly", "OrbitalPhase", "AzimuthalAnglePrimarySpin",
-               "AzimuthalAngleSecondarySpin", "PrimarySpinCompX", "PrimarySpinCompY", "SecondarySpinCompX",
-               "SecondarySpinCompY")
+    # aligned spins (magnitude only): azimuthal angles and X/Y components are 0, not random
+    for body in ("Primary", "Secondary"):
+        for c in (f"AzimuthalAngle{body}Spin", f"{body}SpinCompX", f"{body}SpinCompY"):
+            assert np.all(merged[c] == 0), c
+    sampled = ("InclinationAngle", "PolarisationAngle", "MeanAnomaly", "OrbitalPhase")
     for c in single:
         if c not in sampled:
             np.testing.assert_array_equal(merged[c], single[c], err_msg=c)
         else:  # chunk 0 = (42, 0) = seed 42: same random values as the single run; chunk 1 has its own
             np.testing.assert_array_equal(merged[c][:25], single[c][:25], err_msg=c)
-            if "Comp" not in c:  # the components are 0 for aligned spins: only the angles are random
-                assert not np.allclose(merged[c][25:], single[c][25:]), c
+            assert not np.allclose(merged[c][25:], single[c][25:]), c
 
 
 def test_update_adds_a_column_and_checks_it():

@@ -152,3 +152,17 @@ def test_cli_chunk(tmp_path):
     subprocess.run(cmd, check=True, capture_output=True)
     m = metadata("cli_test.hdf5")
     assert m["RandomSeed"] == 4 and m["ChunkIndex"] == 0
+
+
+def test_aligned_and_antialigned_spins_have_zero_xy_components():
+    """Only Sz given: X and Y are exactly 0 (sin(pi) is not 0 in floating point), whatever the sampled azimuth."""
+    df = bhbh_df(6)[["m1", "m2", "f", "dl"]].assign(sz1=[0.5, -0.5] * 3, sz2=[-0.2, 0.3] * 3)
+    header = {k: v for k, v in BHBH_MAP.items() if "SpinParameter" not in k}
+    header.update({"PrimarySpinCompZ": "sz1[]", "SecondarySpinCompZ": "sz2[]"})
+    for seed in (1, 2):
+        b = binaries(make(df, "StellarBinaryBHBH", f"al{seed}.hdf5", header=header, randomstate=seed))
+        for c in ("PrimarySpinCompX", "PrimarySpinCompY", "SecondarySpinCompX", "SecondarySpinCompY"):
+            assert np.all(b[c] == 0), c
+        for body in ("Primary", "Secondary"):  # rows with m1 < m2 are swapped: compare with the output Sz
+            np.testing.assert_array_equal(b[f"PolarAngle{body}Spin"], np.where(b[f"{body}SpinCompZ"] < 0, np.pi, 0.0))
+        assert (b["PolarAnglePrimarySpin"] == np.pi).any()

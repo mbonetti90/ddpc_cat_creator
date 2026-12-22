@@ -715,7 +715,10 @@ def _complete_spins(data: QTable, given: set, source_type: str, randomstate) -> 
         if "x" in given_vals:
             _agree(chi_c, chi, f"|{body}SpinComp|", np.sqrt(sum(x ** 2 for x in given_vals.values())), rows,
                    f"{body.lower()} spin magnitude", rtol=0, atol=d.SPIN_ATOL)
-        from_angles = {"x": chi * np.sin(th) * np.cos(ph), "y": chi * np.sin(th) * np.sin(ph), "z": chi * np.cos(th)}
+        # sin(pi) is 1.2e-16 in floating point: use exactly 0 for (anti-)aligned spins, so that their X and Y
+        # components are 0 and do not depend on the (then undefined, possibly sampled) azimuthal angle
+        sin_th = np.where((th == 0) | (th == np.pi), 0.0, np.sin(th))
+        from_angles = {"x": chi * sin_th * np.cos(ph), "y": chi * sin_th * np.sin(ph), "z": chi * np.cos(th)}
         for axis, value in given_vals.items():
             label = f"{chi_c}, {th_c}" + (f", {ph_c}" if axis != "z" else "")
             _agree(f"{body}SpinComp{axis.upper()}", value, f"the value from {label}", from_angles[axis], rows,

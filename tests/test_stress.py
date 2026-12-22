@@ -55,7 +55,7 @@ def run(source_type, columns, system="Equatorial", seed=0, hubble=None):
     with warnings.catch_warnings():
         warnings.simplefilter("ignore")
         out, _ = func.validate_and_complete_data(to_qtable(dict(columns)), meta, source_type,
-                                                 rng=np.random.RandomState(seed))
+                                                 randomstate=seed)
     return out
 
 
@@ -495,7 +495,7 @@ def test_hubble_flow_values(value, expected):
     meta = {"CommonDatasetName": "t", "SkyCoordinateSystem": "Equatorial", "HubbleFlow": value}
     with warnings.catch_warnings():
         warnings.simplefilter("ignore")
-        _, meta = func.validate_and_complete_data(to_qtable(inp), meta, st, rng=np.random.RandomState(0))
+        _, meta = func.validate_and_complete_data(to_qtable(inp), meta, st, randomstate=0)
     assert meta["HubbleFlow"] == expected
 
 
@@ -507,7 +507,7 @@ def test_hubble_flow_missing_or_invalid(meta_value, match):
     if meta_value is not None:
         meta["HubbleFlow"] = meta_value
     with pytest.raises(ValueError, match=match):
-        func.validate_and_complete_data(to_qtable(inp), meta, "StellarBinaryBHBH", rng=np.random.RandomState(0))
+        func.validate_and_complete_data(to_qtable(inp), meta, "StellarBinaryBHBH", randomstate=0)
 
 
 def test_hubble_flow_inconsistent_redshift_raises():
@@ -525,7 +525,7 @@ def test_hubble_flow_inconsistent_redshift_raises():
 def test_hubble_flow_distance_warnings():
     def validate(st, inp, hubble):
         meta = {"CommonDatasetName": "t", "SkyCoordinateSystem": "Equatorial", "HubbleFlow": hubble}
-        return func.validate_and_complete_data(to_qtable(inp), meta, st, rng=np.random.RandomState(0))[0]
+        return func.validate_and_complete_data(to_qtable(inp), meta, st, randomstate=0)[0]
 
     t, inp = base_input("StellarBinaryNSWD")  # galactic distances
     with pytest.warns(UserWarning, match="HubbleFlow = yes .* closer than"):
@@ -859,21 +859,28 @@ def test_merge_of_chunks_matches_single_run():
     cm.process_catalog(sourcetype="StellarBinaryBHBH", input_data=paths[0], input_metadata=paths[1],
                        input_header=paths[2], output="single.hdf5")
     chunks = []
-    for k, part in enumerate((df.iloc[:15], df.iloc[15:])):
+    for k, part in enumerate((df.iloc[:15], df.iloc[15:]), start=1):
         p = cm.write_temp_inputs(part.reset_index(drop=True), META, header)
         cm.process_catalog(sourcetype="StellarBinaryBHBH", input_data=p[0], input_metadata=p[1],
-                           input_header=p[2], output=f"chunk{k}.hdf5")
+                           input_header=p[2], output=f"chunk{k}.hdf5", randomstate=(42, k))
         chunks.append(f"chunk{k}_stress.hdf5")
     cm.merge_hdf5(chunks, "merged.hdf5")
     single, _ = read_binaries("single_stress.hdf5")
     merged, _ = read_binaries("merged.hdf5")
     assert set(single) == set(merged)
-    deterministic = [c for c in single if c not in ("InclinationAngle", "PolarisationAngle", "MeanAnomaly",
-                                                    "OrbitalPhase", "AzimuthalAnglePrimarySpin",
-                                                    "AzimuthalAngleSecondarySpin", "PrimarySpinCompX",
-                                                    "PrimarySpinCompY", "SecondarySpinCompX", "SecondarySpinCompY")]
-    for c in deterministic:
-        np.testing.assert_array_equal(merged[c], single[c], err_msg=c)
+    with h5py.File("merged.hdf5", "r") as f:
+        meta = dict(f["Metadata"].attrs)
+    assert meta["NumberChunks"] == 2 and meta["RandomSeed"] == 42 and "ChunkIndex" not in meta
+    sampled = ("InclinationAngle", "PolarisationAngle", "MeanAnomaly", "OrbitalPhase", "AzimuthalAnglePrimarySpin",
+               "AzimuthalAngleSecondarySpin", "PrimarySpinCompX", "PrimarySpinCompY", "SecondarySpinCompX",
+               "SecondarySpinCompY")
+    for c in single:
+        if c not in sampled:
+            np.testing.assert_array_equal(merged[c], single[c], err_msg=c)
+        else:  # chunk 1 = (42, 1) = seed 42: same random values as the single run; chunk 2 has its own
+            np.testing.assert_array_equal(merged[c][:15], single[c][:15], err_msg=c)
+            if "Comp" not in c:  # the components are 0 for aligned spins: only the angles are random
+                assert not np.allclose(merged[c][15:], single[c][15:]), c
 
 
 def test_update_adds_a_column_and_checks_it():

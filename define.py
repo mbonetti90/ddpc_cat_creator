@@ -29,8 +29,23 @@ METADATA = [
     'HubbleFlow',
     'Description',
     'NumberBinaries',
+    'RandomSeed',
+    'NumberChunks',
+    'ChunkIndex',
     'LISA_EPOCH_TCB',
 ]
+
+# Reproducibility of the randomly sampled columns (filled in by the code, not by the user):
+#   RandomSeed:   the seed (process_catalog randomstate / CLI --randomstate). Each sampled column has its
+#                 own generator, derived from the seed, the chunk index and the column name (see
+#                 func.column_generator): its values do not depend on the other columns.
+#   NumberChunks: number of chunks the catalogue was made in: 1 for a catalogue made in one pass
+#                 (randomstate=seed), K for K chunks joined by merge_hdf5.
+#   ChunkIndex:   only in a single chunk, made with randomstate=(seed, chunk), chunk = 1, 2, ...;
+#                 merge_hdf5 checks that the chunks are 1..K in order, with the same RandomSeed, and
+#                 replaces ChunkIndex with NumberChunks = K.
+# A catalogue is reproduced by running chunk k = 1..NumberChunks with randomstate=(RandomSeed, k) on the
+# same rows, in the same order (randomstate=RandomSeed when NumberChunks = 1).
 
 
 # nested dictionary specifying the columns for each kind of supported sources.

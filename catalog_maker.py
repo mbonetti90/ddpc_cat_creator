@@ -36,6 +36,7 @@ import os
 import re
 import tempfile
 import uuid
+import warnings
 import numpy as np
 import pandas as pd
 import h5py
@@ -53,6 +54,7 @@ from func import (
     set_verbose,
     parse_metadata_file,
     output_path,
+    parse_randomstate,
 )
 
 # -------------------------------------------------------------------------
@@ -384,7 +386,12 @@ def merge_hdf5(files, output, data_groups=("Binaries", "Astro"), delete_inputs=T
     overwrite     : bool         -- replace `output` if it already exists (default: raise FileExistsError).
 
     All files are checked before writing: they must contain the same datasets in each group, the
-    same SourceType and CommonDatasetName, and consistent row counts.
+    same SourceType, CommonDatasetName and HubbleFlow, and consistent row counts.
+
+    The files must be the chunks of one catalogue, made with randomstate=(seed, chunk): the same
+    RandomSeed, and ChunkIndex = 1, 2, ..., K in the order given. The merged file has NumberChunks = K
+    (and no ChunkIndex), so it can be reproduced chunk by chunk (see define.py). Files made before
+    RandomSeed existed (no RandomSeed, NumberChunks or ChunkIndex) are merged with a warning.
     """
     files = list(files)
     if not files:
@@ -405,6 +412,10 @@ def merge_hdf5(files, output, data_groups=("Binaries", "Astro"), delete_inputs=T
                 raise ValueError(f"{fname}: datasets in group '{g}' have different lengths {sorted(r)}.")
         return groups, {g: r.pop() for g, r in rows.items()}, meta
 
+    def random_info(fname):
+        with h5py.File(fname, "r") as f:
+            return {k: f["Metadata"].attrs.get(k) for k in ("RandomSeed", "NumberChunks", "ChunkIndex")}
+
     ref_groups, _, ref_meta = describe(files[0])
     total_rows = 0
     for fname in files:
@@ -418,6 +429,27 @@ def merge_hdf5(files, output, data_groups=("Binaries", "Astro"), delete_inputs=T
         if meta != ref_meta:
             raise ValueError(f"{fname} has {meta}, {files[0]} has {ref_meta}.")
         total_rows += rows.get("Binaries", 0)
+
+    # chunks of one catalogue: same seed, ChunkIndex 1..K in order
+    rand = [random_info(fname) for fname in files]
+    if all(v is None for r in rand for v in r.values()):
+        number_chunks = None
+        warnings.warn("The files have no RandomSeed / ChunkIndex metadata (made with an older version): "
+                      "merged without NumberChunks; the random columns cannot be traced to a seed.")
+    else:
+        not_chunks = [fname for fname, r in zip(files, rand) if r["ChunkIndex"] is None]
+        if not_chunks:
+            raise ValueError(
+                f"merge_hdf5 joins the chunks of one catalogue, made with randomstate=(seed, chunk), chunk = 1, 2, ...: "
+                f"{not_chunks} have no ChunkIndex (a catalogue made in one pass, or already merged, has NumberChunks)."
+            )
+        seeds = [int(r["RandomSeed"]) for r in rand]
+        if len(set(seeds)) != 1:
+            raise ValueError(f"The chunks of one catalogue must have the same RandomSeed; got {seeds} for {files}.")
+        chunks = [int(r["ChunkIndex"]) for r in rand]
+        if chunks != list(range(1, len(files) + 1)):
+            raise ValueError(f"The chunks must be given in order with ChunkIndex 1..{len(files)}; got {chunks} for {files}.")
+        number_chunks = len(files)
 
     def copy_attributes(src, dst):
         for key, val in src.attrs.items():
@@ -452,6 +484,9 @@ def merge_hdf5(files, output, data_groups=("Binaries", "Astro"), delete_inputs=T
                 meta = out.create_group("Metadata")
                 copy_attributes(f["Metadata"], meta)
                 meta.attrs["NumberBinaries"] = total_rows
+                if number_chunks is not None:
+                    del meta.attrs["ChunkIndex"]
+                    meta.attrs["NumberChunks"] = number_chunks
     except Exception:
         if os.path.exists(output):
             os.remove(output)
@@ -486,7 +521,7 @@ def process_catalog(
     input_header: str = None,
     input_data_astro: str = None,
     plot: bool = False,
-    randomstate: int = 42,
+    randomstate=42,
     read: str = None,
     update: bool = False,
     update_replace: bool = False,
@@ -507,6 +542,14 @@ def process_catalog(
     All file inputs (input_data, input_metadata, input_header, input_data_astro) must be
     file path strings because downstream functions in func.py expect to read files.
     Use write_temp_inputs() to create them from in-memory objects.
+
+    randomstate: seed of the random sampling of missing optional columns (default 42): an integer, or
+      (seed, chunk) with chunk = 1, 2, ... when a big catalogue is made in chunks to be joined with
+      merge_hdf5 (an integer seed is the same as (seed, 1)). Each sampled column has its own generator,
+      derived from the seed, the chunk and the column name, so its values do not depend on the other
+      columns. Use a different seed for each catalogue (population), and the same seed for all the chunks
+      of one catalogue. The seed and the chunk are stored in the metadata (RandomSeed, NumberChunks or
+      ChunkIndex): see define.py.
 
     Returns (data QTable, metadata dict, astro QTable or None).
     """
@@ -542,6 +585,8 @@ def process_catalog(
 
     if overwrite and mode != "create":
         raise ValueError("overwrite applies only to create mode (use update_replace to change an existing file).")
+    if mode == "create":
+        parse_randomstate(randomstate)  # check it before any processing
 
     try:
         ######################################################################################
@@ -566,12 +611,10 @@ def process_catalog(
                 print(f"Getting header info from {input_header}...")
             standardized_data, standardized_metadata = standardize_data(user_data, user_metadata, sourcetype, input_header)
 
-            # Complete dataframe with columns that are needed by waveform.
-            # A local RandomState gives the same numbers as np.random.seed(randomstate) did,
-            # without touching the global numpy random state.
-            rng = np.random.RandomState(int(randomstate))
+            # Complete dataframe with columns that are needed by waveform. Missing optional columns are
+            # sampled with one generator per column, from randomstate (the global numpy state is not used).
             standardized_data, standardized_metadata = validate_and_complete_data(
-                standardized_data, standardized_metadata, sourcetype, rng=rng
+                standardized_data, standardized_metadata, sourcetype, randomstate=randomstate
             )
 
             print(f"\nSaving standardized data to {output}...")
@@ -668,7 +711,14 @@ def main():
         "--randomstate",
         type=int,
         default=42,
-        help="Choose seed for random number generator (integer).",
+        help="Seed of the random sampling of missing optional columns (non-negative integer, default 42).",
+    )
+    parser.add_argument(
+        "--chunk",
+        type=int,
+        default=None,
+        help="Index (1, 2, ...) of this chunk when a big catalogue is made in chunks: the sampling uses "
+             "(randomstate, chunk), and the chunks are joined with merge_hdf5.",
     )
     parser.add_argument(
         "--verbose", required=False, action="store_true", help="Increase output verbosity."
@@ -711,7 +761,7 @@ def main():
         input_header=args.input_header,
         input_data_astro=args.input_data_astro,
         plot=args.plot,
-        randomstate=args.randomstate,
+        randomstate=args.randomstate if args.chunk is None else (args.randomstate, args.chunk),
         read=args.read,
         update=args.update,
         update_replace=args.update_replace,

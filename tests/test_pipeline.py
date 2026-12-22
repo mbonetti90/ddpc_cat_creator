@@ -266,13 +266,19 @@ def test_temp_files_do_not_collide():
     assert p1[0] != p2[0] and p1[1] != p2[1]
 
 
+def two_chunks(seed=7):
+    """Two chunks of one catalogue (randomstate=(seed, 1) and (seed, 2)), copied to a.hdf5 and b.hdf5."""
+    for name, k in (("a", 1), ("b", 2)):
+        path = make(bhbh_df(), "StellarBinaryBHBH", f"chunk{k}.hdf5", header=BHBH_MAP, randomstate=(seed, k))
+        shutil.copy(path, f"{name}.hdf5")  # no readme next to these copies
+
+
 def test_merge(tmp_path):
-    path = make(bhbh_df(), "StellarBinaryBHBH", "bhbh.hdf5", header=BHBH_MAP)
-    shutil.copy(path, "a.hdf5")
-    shutil.copy(path, "b.hdf5")  # no readme next to these copies
+    two_chunks()
     cm.merge_hdf5(["a.hdf5", "b.hdf5"], "merged.hdf5", delete_inputs=False)
     assert os.path.exists("a.hdf5")
-    assert metadata("merged.hdf5")["NumberBinaries"] == 1200
+    m = metadata("merged.hdf5")
+    assert m["NumberBinaries"] == 1200 and m["NumberChunks"] == 2 and m["RandomSeed"] == 7 and "ChunkIndex" not in m
     assert len(binaries("merged.hdf5")["Declination"]) == 1200
     with h5py.File("b.hdf5", "a") as f:
         del f["Binaries/Declination"]
@@ -319,9 +325,7 @@ def test_create_does_not_overwrite_existing_catalogue():
 
 
 def test_merge_does_not_overwrite_existing_output():
-    path = make(bhbh_df(), "StellarBinaryBHBH", "bhbh.hdf5", header=BHBH_MAP)
-    shutil.copy(path, "a.hdf5")
-    shutil.copy(path, "b.hdf5")
+    two_chunks()
     open("merged.hdf5", "w").close()
     with pytest.raises(FileExistsError):
         cm.merge_hdf5(["a.hdf5", "b.hdf5"], "merged.hdf5", delete_inputs=False)

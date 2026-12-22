@@ -7,6 +7,8 @@ import numpy as np
 import math
 import re
 import textwrap
+import numbers
+import zlib
 import csv
 import os
 import io
@@ -412,10 +414,57 @@ def _z_from_dL(dL_Mpc: np.ndarray) -> np.ndarray:
     return dL_to_z_interp(dL_Mpc)
 
 
-def _sample_column(spec_col: dict, n: int, rng) -> u.Quantity:
-    """Draw n values according to the 'sampling' entry of a define.py column."""
+##############################################################################################
+# Random sampling of missing optional columns
+#
+# Every sampled column has its own random generator, derived from the seed, the chunk index and the
+# column name (numpy SeedSequence: entropy = [seed, chunk], spawn_key = (crc32(column name),)):
+# - the values of a column do not depend on which other columns are sampled, or in which order;
+# - an integer seed is the same as (seed, 1): a catalogue made in one pass equals its chunk 1;
+# - (seed, chunk) pairs never collide: chunk 2 of seed 42 is not chunk 1 of seed 43;
+# - row i of a column gets the i-th number of that column's stream, so the values follow the row order
+#   (and, for a catalogue made in chunks, the chunk size).
+# Catalogues of different populations should use different seeds: the source type and the dataset
+# name are not part of the key, so two catalogues with the same seed share the same streams.
+# The seed and the chunks are stored in the metadata (RandomSeed, NumberChunks, ChunkIndex).
+RANDOMSTATE_HELP = (
+    "randomstate must be a non-negative integer seed, or a pair (seed, chunk) with chunk = 1, 2, ... "
+    "the index of the chunk when a big catalogue is made in chunks (an integer seed is the same as (seed, 1))."
+)
+
+
+RANDOM_METADATA = ('RandomSeed', 'NumberChunks', 'ChunkIndex')
+
+
+def parse_randomstate(randomstate) -> tuple[int, int | None]:
+    """Return (seed, chunk) from an integer seed or a (seed, chunk) pair; chunk is None for an integer seed."""
+    def is_int(x):
+        return isinstance(x, numbers.Integral) and not isinstance(x, (bool, np.bool_))
+    if isinstance(randomstate, (tuple, list, np.ndarray)):
+        if len(randomstate) != 2:
+            raise ValueError(f"{RANDOMSTATE_HELP} Got {randomstate!r}.")
+        seed, chunk = randomstate
+        if not is_int(chunk) or chunk < 1:
+            raise ValueError(f"{RANDOMSTATE_HELP} Got chunk {chunk!r} (chunks are numbered from 1).")
+        chunk = int(chunk)
+    else:
+        seed, chunk = randomstate, None
+    if not is_int(seed) or seed < 0:
+        raise ValueError(f"{RANDOMSTATE_HELP} Got seed {seed!r}.")
+    return int(seed), chunk
+
+
+def column_generator(randomstate, column: str) -> np.random.Generator:
+    """Random generator of one column, from the seed, the chunk index (1 for an integer seed) and the column name."""
+    seed, chunk = parse_randomstate(randomstate)
+    key = zlib.crc32(column.encode("utf-8"))  # stable on every machine (Python's hash() is not)
+    return np.random.default_rng(np.random.SeedSequence(entropy=[seed, chunk or 1], spawn_key=(key,)))
+
+
+def _sample_column(column: str, spec_col: dict, n: int, randomstate) -> u.Quantity:
+    """Draw n values according to the 'sampling' entry of a define.py column, with the column's own generator."""
     col_range = spec_col["range"]
-    samples = (rng if rng is not None else np.random).uniform(col_range[0], col_range[1], size=n)
+    samples = column_generator(randomstate, column).uniform(col_range[0], col_range[1], size=n)
     sampling = spec_col["sampling"]
     if sampling == "uniform":
         values = samples
@@ -595,7 +644,7 @@ def _masses_from_combinations(data: QTable, source_type: str) -> None:
     data["SecondaryMassSourceFrame"] = q * m_tot / (1 + q) / zp1 * u.Msun
 
 
-def _complete_spins(data: QTable, given: set, source_type: str, rng) -> None:
+def _complete_spins(data: QTable, given: set, source_type: str, randomstate) -> None:
     """
     Spins can be given as magnitude (+ polar/azimuthal angles), as the three components, or as the Z
     component only (aligned spins). The output has magnitude, angles and (where defined) components.
@@ -626,7 +675,7 @@ def _complete_spins(data: QTable, given: set, source_type: str, rng) -> None:
                 ph = np.mod(np.arctan2(sy, sx), 2 * np.pi)
                 undefined = (sx == 0) & (sy == 0)  # aligned spins: azimuthal angle not defined by the components
                 if undefined.any() and "sampling" in spec.get(ph_c, {}):
-                    ph = np.where(undefined, _sample_column(spec[ph_c], n, rng).to_value(u.rad), ph)
+                    ph = np.where(undefined, _sample_column(ph_c, spec[ph_c], n, randomstate).to_value(u.rad), ph)
                 else:
                     ph = np.where(undefined, 0.0, ph)
             given_vals = {"x": sx, "y": sy, "z": sz}
@@ -638,13 +687,13 @@ def _complete_spins(data: QTable, given: set, source_type: str, rng) -> None:
             elif sz is not None:
                 th = np.where(sz < 0, np.pi, 0.0)  # aligned / anti-aligned
             elif "sampling" in spec.get(th_c, {}):
-                th = _sample_column(spec[th_c], n, rng).to_value(u.rad)
+                th = _sample_column(th_c, spec[th_c], n, randomstate).to_value(u.rad)
             else:
                 th = np.zeros(n)  # aligned spins
             if g(ph_c):
                 ph = v(ph_c)
             elif "sampling" in spec.get(ph_c, {}):
-                ph = _sample_column(spec[ph_c], n, rng).to_value(u.rad)
+                ph = _sample_column(ph_c, spec[ph_c], n, randomstate).to_value(u.rad)
             else:
                 ph = np.zeros(n)
             given_vals = {"z": sz} if sz is not None else {}
@@ -755,7 +804,7 @@ def validate_and_complete_data(
     data: QTable,
     user_metadata: dict,
     source_type: str,
-    rng: np.random.RandomState | None = None,
+    randomstate=42,
 ) -> tuple[QTable, dict]:
     """
     Validates the input catalogue and completes the optional quantities that can be derived or sampled.
@@ -765,8 +814,10 @@ def validate_and_complete_data(
         data (QTable): Input QTable with existing data (canonical column names, any compatible units)
         user_metadata (dict): metadata of the catalogue
         source_type (str): The type of source to guide optional column completion
-        rng (np.random.RandomState, optional): random generator used to sample missing optional
-            columns. If None, the global numpy random state is used.
+        randomstate (int or (int, int), optional): seed of the random sampling of missing optional
+            columns, or (seed, chunk) with chunk = 1, 2, ... for a catalogue made in chunks (an integer
+            seed is the same as (seed, 1)). Each column has its own generator (see column_generator).
+            Stored in the metadata: RandomSeed, and NumberChunks = 1 (integer seed) or ChunkIndex = chunk.
 
     Returns:
         QTable: The completed data table
@@ -788,6 +839,14 @@ def validate_and_complete_data(
     if 'NumberBinaries' in user_metadata and str(user_metadata['NumberBinaries']) != str(len(data)):
         warnings.warn(f"NumberBinaries={user_metadata['NumberBinaries']} in metadata, but the data has {len(data)} rows: using {len(data)}.")
     user_metadata['NumberBinaries'] = len(data)
+    # random sampling: seed and chunk, filled in by the code (see the RANDOMSTATE_HELP comment block)
+    seed, chunk = parse_randomstate(randomstate)
+    random_meta = {'RandomSeed': seed, 'NumberChunks': 1} if chunk is None else {'RandomSeed': seed, 'ChunkIndex': chunk}
+    for key in RANDOM_METADATA:
+        if key in user_metadata and str(user_metadata[key]) != str(random_meta.get(key)):
+            raise ValueError(f"Metadata '{key}' = {user_metadata[key]!r} is filled in by the code from randomstate "
+                             f"({randomstate!r}): remove it from the metadata, or pass the matching randomstate.")
+    user_metadata.update(random_meta)
     if 'SourceType' in user_metadata and user_metadata['SourceType'] != source_type:
         raise ValueError(f"SourceType '{user_metadata['SourceType']}' in metadata differs from the selected source type '{source_type}'.")
     user_metadata['SourceType'] = source_type
@@ -918,7 +977,7 @@ def validate_and_complete_data(
     ##########################################################################################
     # sky position, spins, sampled angles, phases
     _complete_sky(data, given, user_metadata, source_type)
-    _complete_spins(data, given, source_type, rng)
+    _complete_spins(data, given, source_type, randomstate)
 
     for column in P2:
         if column not in data.colnames and "sampling" in P2[column]:
@@ -926,7 +985,7 @@ def validate_and_complete_data(
                 continue
             if user_metadata["SkyCoordinateSystem"] == "Ecliptic" and column in ["RightAscension","Declination"]:
                 continue
-            data[column] = _sample_column(P2[column], len(data), rng)
+            data[column] = _sample_column(column, P2[column], len(data), randomstate)
 
     _complete_phases(data, given, source_type, circ)
 
@@ -1508,6 +1567,12 @@ def read_or_update_hdf5(
                     continue
                 if k not in d.METADATA:
                     raise ValueError(f"Wrong entry:'{k}' in metadata.")
+                if k in RANDOM_METADATA:
+                    # they describe how the catalogue was made: an update samples nothing
+                    if k in metadata_grp.attrs and str(metadata_grp.attrs[k]) == str(v):
+                        continue
+                    raise ValueError(f"Metadata '{k}' is written when the catalogue is created and cannot be set "
+                                     f"or changed by an update (file: {metadata_grp.attrs.get(k)!r}, new: {v!r}).")
                 if k == "HubbleFlow":
                     v = "yes" if hubble_flow(v) else "no"
                     if k in metadata_grp.attrs:
